@@ -1,0 +1,110 @@
+name: Release - Build & Publish Artifacts
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (Linux x86_64 & ARM64)
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            goarch: amd64
+          - arch: arm64
+            goarch: arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          cache: true
+          cache-dependency-path: backend/go.sum
+
+      - name: Build backend binaries
+        working-directory: ./backend
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.goarch }} go build -trimpath -ldflags="-s -w -X main.version=${{ github.ref_name }}" -o ../dist/arvedeploy-api-${{ matrix.arch }} ./cmd/arvedeploy-api
+          CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.goarch }} go build -trimpath -ldflags="-s -w -X main.version=${{ github.ref_name }}" -o ../dist/arvedeploy-worker-${{ matrix.arch }} ./cmd/arvedeploy-worker
+
+      - name: Build frontend
+        if: matrix.arch == 'amd64'
+        working-directory: ./dashboard
+        run: |
+          npm ci
+          npm run build
+
+      - name: Package dashboard dist
+        if: matrix.arch == 'amd64'
+        run: |
+          tar -czf dist/arvedeploy-dashboard.tar.gz -C dashboard/dist .
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: artifacts-${{ matrix.arch }}
+          path: dist/*
+          retention-days: 30
+
+  release:
+    name: Create GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum * > checksums.txt
+          cat checksums.txt
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ARVEDEPLOY ${{ github.ref_name }}
+          body: |
+            ## ARVEDEPLOY ${{ github.ref_name }}
+
+            Self-hosted deployment control plane untuk VPS kecil hingga menengah.
+
+            ### Artifacts
+            - `arvedeploy-api-amd64`, `arvedeploy-worker-amd64` — Linux x86_64 binaries
+            - `arvedeploy-api-arm64`, `arvedeploy-worker-arm64` — Linux ARM64 binaries
+            - `arvedeploy-dashboard.tar.gz` — Pre-built React dashboard assets
+            - `checksums.txt` — SHA256 checksums for verification
+
+            ### Quick Install (one-liner)
+            ```bash
+            curl -fsSL https://raw.githubusercontent.com/Ardiputra614/ARVEDEPLOY/main/scripts/install.sh | sudo bash -s -- --release-version ${{ github.ref_name }}
+            ```
+
+            Or with domain + auto SSL:
+            ```bash
+            curl -fsSL https://raw.githubusercontent.com/Ardiputra614/ARVEDEPLOY/main/scripts/install.sh | sudo bash -s -- \
+              --release-version ${{ github.ref_name }} \
+              --domain deploy.example.com \
+              --access both \
+              --ssl auto
+            ```
+
+            See [INSTALL.md](https://github.com/Ardiputra614/ARVEDEPLOY/blob/main/docs/INSTALL.md) for full options.
+          files: |
+            dist/*
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

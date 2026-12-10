@@ -1,0 +1,118 @@
+package build
+
+import (
+	"errors"
+	"fmt"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"github.com/arvedeploy/arvedeploy/internal/models"
+)
+
+var (
+	repoFullNameRegex  = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`)
+	branchRegex        = regexp.MustCompile(`^[A-Za-z0-9._/-]{1,250}$`)
+	commitSHARegex     = regexp.MustCompile(`^[a-fA-F0-9]{40}$`)
+	pathComponentRegex = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+)
+
+// ValidateRepoFullName accepts only a GitHub owner/name pair.
+func ValidateRepoFullName(v string) error {
+	if !repoFullNameRegex.MatchString(v) {
+		return errors.New("repo_full_name must be in owner/name format")
+	}
+	parts := strings.Split(v, "/")
+	if len(parts) != 2 {
+		return errors.New("repo_full_name must be in owner/name format")
+	}
+	for _, part := range parts {
+		if part == "." || part == ".." || strings.Contains(part, "..") {
+			return errors.New("repo_full_name contains an unsafe path segment")
+		}
+	}
+	return nil
+}
+
+// ValidateBranch rejects branch names that could be interpreted as git options
+// or escape a ref namespace.
+func ValidateBranch(branch string) error {
+	if branch == "" || !branchRegex.MatchString(branch) ||
+		strings.Contains(branch, "..") || strings.HasPrefix(branch, "/") ||
+		strings.HasSuffix(branch, "/") || strings.HasPrefix(branch, "-") {
+		return errors.New("invalid branch name")
+	}
+	for _, part := range strings.Split(branch, "/") {
+		if part == "" || strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".lock") {
+			return errors.New("invalid branch name")
+		}
+	}
+	return nil
+}
+
+// ValidateCommitSHA ensures a full 40-character git object ID.
+func ValidateCommitSHA(v string) error {
+	if !commitSHARegex.MatchString(v) {
+		return errors.New("commit_sha must be a 40-character hex SHA")
+	}
+	return nil
+}
+
+// NormalizeOutputDir validates a static build output path relative to the
+// repository root. Empty defaults to "dist".
+func NormalizeOutputDir(preset models.RuntimePreset, v string) (string, error) {
+	if preset != models.PresetReactStatic {
+		return strings.TrimSpace(v), nil
+	}
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return "dist", nil
+	}
+	if !validRelativePath(v) || v == "." {
+		return "", errors.New("output_dir must be a relative directory inside the repository")
+	}
+	return filepath.ToSlash(filepath.Clean(v)), nil
+}
+
+// NormalizeBuildTarget validates a Go main package path relative to the
+// repository root. Empty defaults to ".".
+func NormalizeBuildTarget(preset models.RuntimePreset, v string) (string, error) {
+	if preset != models.PresetGoBinary {
+		return strings.TrimSpace(v), nil
+	}
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return ".", nil
+	}
+	if v == "." || v == "./" {
+		return ".", nil
+	}
+	trimmed := strings.TrimPrefix(v, "./")
+	if !validRelativePath(trimmed) {
+		return "", errors.New("build_target must be a relative Go package path inside the repository")
+	}
+	return "./" + filepath.ToSlash(filepath.Clean(trimmed)), nil
+}
+
+func validRelativePath(v string) bool {
+	if v == "" || strings.HasPrefix(v, "/") || strings.ContainsAny(v, "\\\x00\r\n") {
+		return false
+	}
+	cleaned := filepath.Clean(v)
+	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		return false
+	}
+	for _, part := range strings.Split(filepath.ToSlash(cleaned), "/") {
+		if part == "" || part == "." || part == ".." || !pathComponentRegex.MatchString(part) {
+			return false
+		}
+	}
+	return true
+}
+
+func repoURL(repoFullName string) (string, error) {
+	if err := ValidateRepoFullName(repoFullName); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("https://github.com/%s.git", repoFullName), nil
+}

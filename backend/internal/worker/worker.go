@@ -1,0 +1,446 @@
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/arvedeploy/arvedeploy/internal/admission"
+	"github.com/arvedeploy/arvedeploy/internal/artifact"
+	"github.com/arvedeploy/arvedeploy/internal/build"
+	"github.com/arvedeploy/arvedeploy/internal/crypto"
+	"github.com/arvedeploy/arvedeploy/internal/models"
+	"github.com/arvedeploy/arvedeploy/internal/runtime"
+	"github.com/arvedeploy/arvedeploy/internal/store"
+)
+
+type HealthChecker interface {
+	Check(ctx context.Context, project *models.Project, release *models.Release) error
+}
+
+type TrafficSwitcher interface {
+	Switch(ctx context.Context, project *models.Project, candidate *models.Release) error
+	Revert(ctx context.Context, project *models.Project, previous *models.Release) error
+	Clear(ctx context.Context, project *models.Project) error
+}
+
+// SourceBuilder checks out and builds a repository commit into staged artifact
+// form. It is implemented by build.Engine and replaced with a fake in tests.
+type SourceBuilder interface {
+	ResolveCommit(ctx context.Context, project *models.Project) (string, error)
+	Build(ctx context.Context, project *models.Project, commitSHA string) (*build.Result, error)
+}
+
+type Worker struct {
+	ID        string
+	Store     store.Store
+	Admission *admission.Controller
+	Runtime   *runtime.Manager
+	Health    HealthChecker
+	Switcher  TrafficSwitcher
+	Builder   SourceBuilder
+	DataDir   string
+	MasterKey []byte
+	Logger    *slog.Logger
+	// DrainTimeout keeps the previous native process running after traffic
+	// moved to the new release so requests already proxied to it can finish.
+	DrainTimeout time.Duration
+	// Sleep is replaceable in tests.
+	Sleep func(ctx context.Context, d time.Duration)
+	// Certs issues HTTPS certificates for new domains after a successful
+	// deployment when AutoTLS is true (ARVEDEPLOY_SSL_MODE=auto).
+	Certs   CertIssuer
+	AutoTLS bool
+}
+
+func (w *Worker) sleep(ctx context.Context, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	if w.Sleep != nil {
+		w.Sleep(ctx, d)
+		return
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
+	}
+}
+
+// ProcessOnce acquires at most one pending job (global apply concurrency = 1) and executes the release pipeline.
+func (w *Worker) ProcessOnce(ctx context.Context) (bool, error) {
+	job, err := w.Store.AcquireNextJob(ctx, w.ID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+
+	dep, err := w.Store.GetDeployment(ctx, job.DeploymentID)
+	if err != nil {
+		_ = w.Store.CompleteJob(ctx, job.ID, "failed")
+		return true, err
+	}
+	proj, err := w.Store.GetProject(ctx, job.ProjectID)
+	if err != nil {
+		_ = w.Store.CompleteJob(ctx, job.ID, "failed")
+		return true, err
+	}
+
+	if err := w.executePipeline(ctx, proj, dep); err != nil {
+		_ = w.Store.CompleteJob(ctx, job.ID, "failed")
+		return true, err
+	}
+	_ = w.Store.CompleteJob(ctx, job.ID, "completed")
+	return true, nil
+}
+
+func (w *Worker) executePipeline(ctx context.Context, proj *models.Project, dep *models.Deployment) error {
+	logStep := func(level, msg string) {
+		_ = w.Store.AppendDeploymentLog(ctx, &models.DeploymentLog{
+			DeploymentID: dep.ID,
+			Level:        level,
+			Message:      msg,
+			CreatedAt:    time.Now().UTC(),
+		})
+	}
+	failDeployment := func(reason string, cause error) error {
+		now := time.Now().UTC()
+		dep.Status = models.StatusFailed
+		dep.ErrorMessage = fmt.Sprintf("%s: %v", reason, cause)
+		dep.FinishedAt = &now
+		_ = w.Store.UpdateDeployment(ctx, dep)
+		logStep("error", dep.ErrorMessage)
+		_ = w.Store.AddNotification(ctx, &models.Notification{
+			ID:        fmt.Sprintf("notif-%d", now.UnixNano()),
+			ProjectID: proj.ID,
+			Severity:  "critical",
+			Title:     fmt.Sprintf("Deployment failed for %s", proj.Name),
+			Message:   dep.ErrorMessage,
+			CreatedAt: now,
+		})
+		return cause
+	}
+
+	// 1. Validating & Admission Control
+	dep.Status = models.StatusValidating
+	_ = w.Store.UpdateDeployment(ctx, dep)
+	logStep("info", "Running resource admission check")
+
+	if err := w.Admission.CheckDeployment(w.DataDir, proj.Preset); err != nil {
+		return failDeployment("admission check rejected", err)
+	}
+
+	// 2. Preparing candidate release
+	dep.Status = models.StatusStarting
+	_ = w.Store.UpdateDeployment(ctx, dep)
+	logStep("info", "Preparing candidate release slot")
+
+	// Only presets with implemented start/health/switch/rollback are allowed.
+	if !proj.Preset.Supported() {
+		return failDeployment("runtime preset is not supported by the deployment worker yet", fmt.Errorf("%s requires runtime start/switch support", proj.Preset))
+	}
+	if dep.CommitSHA == "" || dep.CommitSHA == "manual-trigger" {
+		if proj.RepoFullName == "" || w.Builder == nil {
+			return failDeployment("deployment has no commit/artifact to materialize", errors.New("missing commit sha"))
+		}
+		logStep("info", fmt.Sprintf("Resolving %s branch %s", proj.RepoFullName, proj.Branch))
+		sha, err := w.Builder.ResolveCommit(ctx, proj)
+		if err != nil {
+			return failDeployment("resolve repository branch head", err)
+		}
+		dep.CommitSHA = sha
+		if err := w.Store.UpdateDeployment(ctx, dep); err != nil {
+			return failDeployment("persist resolved commit", err)
+		}
+		logStep("info", "Resolved commit "+sha)
+	}
+	if err := build.ValidateCommitSHA(dep.CommitSHA); err != nil {
+		return failDeployment("invalid deployment commit", err)
+	}
+
+	// Read the staged artifact manifest (if present) before materialization so
+	// the declared entrypoint and preset survive into the release metadata.
+	staged, stagedErr := w.readStagedManifest(proj.ID, dep.CommitSHA)
+	needsSource := proj.RepoFullName != "" && (stagedErr != nil || dep.TriggerType == "github_webhook")
+	if needsSource {
+		if w.Builder == nil {
+			return failDeployment("source builds are disabled", errors.New("build runner is not configured"))
+		}
+		logStep("info", fmt.Sprintf("Building source %s at %s", proj.RepoFullName, dep.CommitSHA))
+		result, err := w.Builder.Build(ctx, proj, dep.CommitSHA)
+		if err != nil {
+			if result != nil {
+				w.logBuildOutput(ctx, dep.ID, result.Log, logStep)
+			}
+			return failDeployment("source build failed", err)
+		}
+		w.logBuildOutput(ctx, dep.ID, result.Log, logStep)
+		staged = result.Manifest
+		stagedErr = nil
+		if dep.ArtifactDigest == "" && result.Manifest != nil {
+			dep.ArtifactDigest = result.Manifest.SHA256
+			_ = w.Store.UpdateDeployment(ctx, dep)
+		}
+		logStep("info", "Source build completed and staged as an immutable artifact")
+	}
+	if stagedErr == nil && staged.Preset != proj.Preset {
+		return failDeployment("artifact preset mismatch", fmt.Errorf("artifact preset %s does not match project preset %s", staged.Preset, proj.Preset))
+	}
+	entrypoint := ""
+	if stagedErr == nil {
+		entrypoint = staged.Entrypoint
+	}
+
+	releaseID := fmt.Sprintf("rel-%s-%d", proj.ID, time.Now().UTC().UnixNano())
+	releaseDir, err := w.Runtime.MaterializeRelease(proj.ID, dep.CommitSHA, releaseID)
+	if err != nil {
+		return failDeployment("materialize staged artifact", err)
+	}
+	logStep("info", "Staged artifact materialized into immutable release directory")
+
+	prevActive, _ := w.Store.GetActiveRelease(ctx, proj.ID)
+	candidate := &models.Release{
+		ID:           releaseID,
+		ProjectID:    proj.ID,
+		ArtifactPath: releaseDir,
+		ManifestJSON: releaseManifestJSON(dep.CommitSHA, proj.Preset, entrypoint),
+		HealthStatus: "unknown",
+		IsActive:     false,
+		CreatedAt:    time.Now().UTC(),
+	}
+
+	startedCandidate := false
+	succeeded := false
+	defer func() {
+		if startedCandidate && !succeeded {
+			if err := w.Runtime.StopReleaseProcess(proj.ID, candidate.ID); err != nil {
+				logStep("warn", "Failed to stop candidate process during cleanup: "+err.Error())
+			}
+		}
+	}()
+
+	if proj.Preset.IsNative() {
+		if entrypoint == "" {
+			entrypoint, err = runtime.DetectEntrypoint(releaseDir)
+			if err != nil {
+				return failDeployment("detect entrypoint", err)
+			}
+			candidate.ManifestJSON = releaseManifestJSON(dep.CommitSHA, proj.Preset, entrypoint)
+		}
+		env, err := w.runtimeEnv(ctx, proj.ID)
+		if err != nil {
+			return failDeployment("load runtime environment", err)
+		}
+		port, err := w.Runtime.AllocatePort(30000, 39999)
+		if err != nil {
+			return failDeployment("allocate port", err)
+		}
+		state, err := w.Runtime.StartProcess(ctx, proj.ID, releaseID, releaseDir, entrypoint, env, port)
+		if err != nil {
+			return failDeployment("start process", err)
+		}
+		startedCandidate = true
+		candidate.Port = state.Port
+		logStep("info", fmt.Sprintf("Started candidate process on port %d", state.Port))
+	}
+
+	if err := w.Store.CreateRelease(ctx, candidate); err != nil {
+		return failDeployment("create candidate release", err)
+	}
+	dep.ReleaseID = candidate.ID
+	_ = w.Store.UpdateDeployment(ctx, dep)
+
+	// 3. Health check before traffic switch
+	dep.Status = models.StatusHealthCheck
+	_ = w.Store.UpdateDeployment(ctx, dep)
+	logStep("info", "Running candidate health check")
+
+	if err := w.Health.Check(ctx, proj, candidate); err != nil {
+		candidate.HealthStatus = "unhealthy"
+		_ = w.Store.UpdateRelease(ctx, candidate)
+		return failDeployment("candidate health check failed; active release preserved", err)
+	}
+	candidate.HealthStatus = "healthy"
+	if err := w.Store.UpdateRelease(ctx, candidate); err != nil {
+		return failDeployment("persist candidate health status", err)
+	}
+
+	// 4. Atomic traffic switch. Hold the project's traffic lock until the
+	// active release is recorded, and re-read the active release under it: a
+	// rollback may have changed it while this build was running.
+	unlockTraffic, err := w.Store.LockProjectTraffic(ctx, proj.ID)
+	if err != nil {
+		return failDeployment("lock project traffic", err)
+	}
+	defer unlockTraffic()
+	if current, err := w.Store.GetActiveRelease(ctx, proj.ID); err == nil {
+		prevActive = current
+	} else if errors.Is(err, store.ErrNotFound) {
+		prevActive = nil
+	} else {
+		return failDeployment("reload active release", err)
+	}
+	dep.Status = models.StatusSwitching
+	_ = w.Store.UpdateDeployment(ctx, dep)
+	logStep("info", "Switching traffic to candidate release")
+
+	if err := w.Switcher.Switch(ctx, proj, candidate); err != nil {
+		w.revertOrClear(ctx, proj, prevActive, logStep)
+		return failDeployment("traffic switch failed; reverted to previous release", err)
+	}
+
+	// 5. Verifying active release
+	dep.Status = models.StatusVerifying
+	_ = w.Store.UpdateDeployment(ctx, dep)
+	logStep("info", "Verifying live endpoint")
+
+	if err := w.Health.Check(ctx, proj, candidate); err != nil {
+		w.revertOrClear(ctx, proj, prevActive, logStep)
+		return failDeployment("post-switch verification failed; rolled back to previous release", err)
+	}
+
+	if err := w.Store.SetActiveRelease(ctx, proj.ID, candidate.ID); err != nil {
+		w.revertOrClear(ctx, proj, prevActive, logStep)
+		return failDeployment("activate release metadata", err)
+	}
+	unlockTraffic()
+	succeeded = true
+
+	now := time.Now().UTC()
+	dep.Status = models.StatusSuccess
+	dep.FinishedAt = &now
+	_ = w.Store.UpdateDeployment(ctx, dep)
+	proj.Status = "active"
+	proj.UpdatedAt = now
+	_ = w.Store.UpdateProject(ctx, proj)
+
+	// Stop the previous native process only after the new release is live and
+	// the drain window passed: nginx reloads gracefully, so its old workers may
+	// still be finishing requests proxied to the previous port.
+	if proj.Preset.IsNative() && prevActive != nil && prevActive.ID != candidate.ID {
+		if w.DrainTimeout > 0 {
+			logStep("info", fmt.Sprintf("Draining previous release for %s before stopping it", w.DrainTimeout))
+			w.sleep(ctx, w.DrainTimeout)
+		}
+		if err := w.Runtime.StopReleaseProcess(proj.ID, prevActive.ID); err != nil {
+			logStep("warn", "Release is active but stopping the previous process failed: "+err.Error())
+		}
+	}
+
+	// Retention: keep the active release, the previous release (for rollback),
+	// and the newest N releases configured on the project.
+	protected := map[string]bool{candidate.ID: true}
+	if prevActive != nil {
+		protected[prevActive.ID] = true
+	}
+	if removed, err := w.Runtime.PruneReleases(proj.ID, protected, proj.RetentionCount); err != nil {
+		logStep("warn", "Release activated but retention cleanup failed: "+err.Error())
+	} else if len(removed) > 0 {
+		logStep("info", fmt.Sprintf("Retention cleanup removed %d old release(s)", len(removed)))
+	}
+
+	if err := w.Runtime.CleanupStaging(proj.ID, dep.CommitSHA); err != nil {
+		logStep("warn", "Release activated but staging cleanup failed: "+err.Error())
+	}
+	w.issuePendingCertificates(ctx, proj, candidate, logStep)
+	logStep("info", "Deployment succeeded and traffic verified")
+	return nil
+}
+
+// revertOrClear restores traffic to the previous release, or removes traffic
+// when this was the project's first release and there is nothing to fall back
+// to. It never leaves nginx or the static `current` symlink pointing at a
+// release that failed verification or activation.
+func (w *Worker) revertOrClear(ctx context.Context, proj *models.Project, prevActive *models.Release, logStep func(level, msg string)) {
+	if prevActive != nil {
+		if err := w.Switcher.Revert(ctx, proj, prevActive); err != nil {
+			logStep("warn", "Failed to revert traffic to previous release: "+err.Error())
+		}
+		if err := w.Store.SetActiveRelease(ctx, proj.ID, prevActive.ID); err != nil {
+			logStep("warn", "Failed to restore previous active release metadata: "+err.Error())
+		}
+		return
+	}
+	if err := w.Switcher.Clear(ctx, proj); err != nil {
+		logStep("warn", "Failed to clear traffic for a failed first release: "+err.Error())
+	}
+}
+
+// readStagedManifest loads the manifest stored alongside the uploaded artifact.
+func (w *Worker) readStagedManifest(projectID, commitSHA string) (*artifact.Manifest, error) {
+	path := filepath.Join(w.Runtime.ReleasesDir, projectID, "staging", commitSHA, "manifest.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return artifact.ParseAndValidateManifest(data, projectID)
+}
+
+// logBuildOutput writes a bounded, line-oriented build log to the deployment
+// log. Build output never contains credentials: the checkout token is removed
+// before the build command runs.
+func (w *Worker) logBuildOutput(ctx context.Context, deploymentID, output string, logStep func(level, msg string)) {
+	output = strings.TrimSpace(output)
+	if output == "" {
+		return
+	}
+	const maxBytes = 16 * 1024
+	if len(output) > maxBytes {
+		output = "... build log truncated ...\n" + output[len(output)-maxBytes:]
+	}
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			continue
+		}
+		logStep("info", line)
+	}
+}
+
+// runtimeEnv decrypts runtime-scope environment variables for a project.
+// Values are never logged.
+func (w *Worker) runtimeEnv(ctx context.Context, projectID string) ([]string, error) {
+	vars, err := w.Store.ListEnvVars(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(vars, func(i, j int) bool { return vars[i].Key < vars[j].Key })
+	out := make([]string, 0, len(vars))
+	for _, ev := range vars {
+		if ev.Scope != "runtime" {
+			continue
+		}
+		if len(w.MasterKey) != 32 {
+			return nil, errors.New("master key is required to decrypt runtime environment variables")
+		}
+		plain, err := crypto.DecryptAESGCM(w.MasterKey, ev.Ciphertext)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt env var %s: %w", ev.Key, err)
+		}
+		out = append(out, ev.Key+"="+string(plain))
+	}
+	return out, nil
+}
+
+func releaseManifestJSON(commitSHA string, preset models.RuntimePreset, entrypoint string) string {
+	b, err := json.Marshal(map[string]string{
+		"commit_sha": commitSHA,
+		"preset":     string(preset),
+		"entrypoint": entrypoint,
+	})
+	if err != nil {
+		return "{}"
+	}
+	return string(b)
+}

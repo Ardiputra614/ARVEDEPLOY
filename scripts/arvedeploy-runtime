@@ -1,0 +1,255 @@
+#!/bin/sh
+# Privileged runtime helper for ARVEDEPLOY native applications.
+#
+# The worker runs as the unprivileged `arvedeploy` user and invokes this helper
+# through sudo. Every argument is validated; the helper can only start/stop a
+# transient systemd unit for an executable inside the ARVEDEPLOY releases tree,
+# running as `arvedeploy-apps` with sandboxing and cgroup resource limits.
+set -eu
+
+SYSTEMD_RUN="${ARVEDEPLOY_SYSTEMD_RUN:-/usr/bin/systemd-run}"
+SYSTEMCTL="${ARVEDEPLOY_SYSTEMCTL:-/usr/bin/systemctl}"
+RELEASES_ROOT="${ARVEDEPLOY_RELEASES_ROOT:-/var/lib/arvedeploy/releases}"
+MEMORY_MAX="512M"
+CPU_QUOTA="80%"
+TASKS_MAX="256"
+
+fail() {
+  echo "arvedeploy-runtime: $*" >&2
+  exit 2
+}
+
+validate_unit() {
+  case "$1" in
+    ''|*[!a-z0-9-]*) fail "invalid unit name" ;;
+  esac
+  case "$1" in
+    arvedeploy-app-*) ;;
+    *) fail "invalid unit name prefix" ;;
+  esac
+  [ "${#1}" -le 120 ] || fail "unit name is too long"
+}
+
+canonical_release_dir() {
+  [ -d "$1" ] || fail "release directory does not exist"
+  real="$(realpath -e "$1")"
+  case "${real}" in
+    "${RELEASES_ROOT}"/*) ;;
+    *) fail "release directory is outside ${RELEASES_ROOT}" ;;
+  esac
+  printf '%s' "${real}"
+}
+
+canonical_path_under_releases() {
+  real="$(realpath -m "$1")"
+  case "${real}" in
+    "${RELEASES_ROOT}"/*) printf '%s' "${real}" ;;
+    *) fail "path is outside ${RELEASES_ROOT}" ;;
+  esac
+}
+
+validate_port() {
+  case "$1" in
+    ''|*[!0-9]*) fail "invalid port" ;;
+  esac
+  [ "$1" -ge 1024 ] && [ "$1" -le 65535 ] || fail "port out of range"
+}
+
+validate_entrypoint() {
+  case "$1" in
+    /*|*..*) fail "invalid entrypoint" ;;
+  esac
+  entry="$RELEASE_DIR/$1"
+  [ -f "${entry}" ] || fail "entrypoint not found"
+  [ -x "${entry}" ] || fail "entrypoint is not executable"
+  case "$(realpath -e "${entry}")" in
+    "${RELEASE_DIR}"/*) ;;
+    *) fail "entrypoint escapes release directory" ;;
+  esac
+  printf '%s' "${entry}"
+}
+
+validate_env_file() {
+  [ -f "$1" ] || fail "environment file not found"
+  real="$(canonical_path_under_releases "$1")"
+  # Control-plane secrets must never be placed in an application env file.
+  if grep -q '^ARVEDEPLOY_' "${real}" 2>/dev/null; then
+    fail "environment file contains reserved ARVEDEPLOY_ variables"
+  fi
+  mode="$(stat -c '%a' "${real}")"
+  case "${mode}" in
+    600|640) ;;
+    *) fail "environment file must be mode 0600 or 0640" ;;
+  esac
+  printf '%s' "${real}"
+}
+
+# project_id_from_release derives the owning project from a release path:
+# ${RELEASES_ROOT}/<project>/releases/<release>. The result is validated so a
+# crafted path can never select another tenant's identity.
+project_id_from_release() {
+  rel="${RELEASE_DIR#"${RELEASES_ROOT}"/}"
+  project="${rel%%/*}"
+  case "${project}" in
+    ''|.|..|*/*|*..*) fail "cannot derive project from release path" ;;
+  esac
+  printf '%s' "${project}"
+}
+
+# app_key is a deterministic, filesystem/group-safe key for a project. The
+# project ID is proj_<hex>; stripping the prefix keeps the derived group name
+# under the Linux 32-character limit while remaining unique per project.
+app_key() {
+  key="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  key="${key#proj_}"
+  key="${key#proj-}"
+  key="$(printf '%s' "${key}" | sed 's/[^a-z0-9-]/-/g; s/^-*//; s/-*$//')"
+  [ -n "${key}" ] || key="default"
+  printf '%s' "$(printf '%s' "${key}" | cut -c1-16 | sed 's/-*$//')"
+}
+
+# prepare_release_permissions gives the project its own group so one
+# application cannot read another application's release tree. The app runs as a
+# DynamicUser in that group; release code stays read-only and group-only.
+# Ownership changes need root, so tests (non-root) skip them.
+prepare_release_permissions() {
+  APP_KEY="$(app_key "$(project_id_from_release)")"
+  APP_GROUP="arvedeploy-app-${APP_KEY}"
+  # Persistent state and cache are per-project and group-writable so an old and
+  # a new release can overlap during a switch without one changing ownership
+  # under the other. They are never inside the read-only release tree.
+  STATE_ROOT="/var/lib/arvedeploy/apps"
+  CACHE_ROOT="/var/cache/arvedeploy/apps"
+  STATE_DIR="${STATE_ROOT}/${APP_KEY}"
+  CACHE_DIR="${CACHE_ROOT}/${APP_KEY}"
+  if [ "$(id -u)" -ne 0 ]; then
+    return 0
+  fi
+  if ! getent group "${APP_GROUP}" >/dev/null 2>&1; then
+    # The worker's unit makes /etc read-only (ProtectSystem=strict) and this
+    # helper inherits that through sudo, so groupadd cannot lock /etc/group.
+    # Run it as its own short-lived systemd unit, outside that namespace.
+    if [ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1; then
+      systemd-run --quiet --wait --pipe --collect --service-type=oneshot \
+        --unit="arvedeploy-groupadd-${APP_KEY}-$$" -- /usr/sbin/groupadd --system "${APP_GROUP}" \
+        || getent group "${APP_GROUP}" >/dev/null 2>&1 \
+        || { echo "cannot create group ${APP_GROUP}" >&2; exit 10; }
+    else
+      groupadd --system "${APP_GROUP}"
+    fi
+  fi
+  project_dir="${RELEASE_DIR%/releases/*}"
+  # Ancestors are traversable but not listable; only this project's group can
+  # enter its own directory and read the release.
+  chmod o+x "${RELEASES_ROOT}" 2>/dev/null || true
+  chmod o+x "$(dirname "${RELEASES_ROOT}")" 2>/dev/null || true
+  # Every directory between the releases root and the release must be
+  # traversable by the app's group; the worker keeps ownership so it can add
+  # releases. 0710: the group can pass through but not list.
+  for dir in "${project_dir}" "${project_dir}/releases"; do
+    [ -d "${dir}" ] || continue
+    chgrp "${APP_GROUP}" "${dir}" 2>/dev/null || true
+    chmod 0710 "${dir}" 2>/dev/null || true
+  done
+  chgrp -R "${APP_GROUP}" "${RELEASE_DIR}"
+  find "${RELEASE_DIR}" -type d -exec chmod 0750 {} +
+  find "${RELEASE_DIR}" -type f ! -perm /111 -exec chmod 0640 {} +
+  find "${RELEASE_DIR}" -type f -perm /111 -exec chmod 0750 {} +
+
+  install -d -m 0711 -o root -g root "${STATE_ROOT}" "${CACHE_ROOT}"
+  # Every release runs as a different DynamicUser, so state written by one
+  # release must stay writable for the next one. A default ACL for the
+  # project group does that without setgid directories: apps such as
+  # WordPress create directories with their parent's mode, and a setgid bit
+  # in that mode is refused by RestrictSUIDSGID.
+  install -d -m 0770 -o root -g "${APP_GROUP}" "${STATE_DIR}" "${CACHE_DIR}"
+  for dir in "${STATE_DIR}" "${CACHE_DIR}"; do
+    # Applied recursively once per directory (and again after a restore,
+    # which removes the marker); new entries inherit the default ACL.
+    [ ! -f "${dir}/.arvedeploy-acl" ] || continue
+    find "${dir}" -type d -perm -2000 -exec chmod g-s {} +
+    setfacl -R -m "g:${APP_GROUP}:rwX,d:g:${APP_GROUP}:rwX,m::rwX,d:m::rwX" "${dir}"
+    : > "${dir}/.arvedeploy-acl"
+    chmod 0640 "${dir}/.arvedeploy-acl"
+  done
+}
+
+command="${1:-}"
+[ -n "${command}" ] || fail "missing command"
+shift || true
+
+case "${command}" in
+  start)
+    [ "$#" -eq 6 ] || fail "usage: start <unit> <release-dir> <entrypoint> <port> <env-file> <log-file>"
+    unit="$1"
+    validate_unit "${unit}"
+    RELEASE_DIR="$(canonical_release_dir "$2")"
+    entry="$(validate_entrypoint "$3")"
+    validate_port "$4"
+    env_file="$(validate_env_file "$5")"
+    log_file="$(canonical_path_under_releases "$6")"
+    [ -d "$(dirname "${log_file}")" ] || fail "log directory does not exist"
+
+    prepare_release_permissions
+
+    "${SYSTEMCTL}" stop "${unit}" >/dev/null 2>&1 || true
+    "${SYSTEMCTL}" reset-failed "${unit}" >/dev/null 2>&1 || true
+
+    # DynamicUser gives every application its own transient UID. The project's
+    # own group (APP_GROUP) is the only shared identity, so app A cannot read
+    # app B's release. State and cache are per-project, group-writable, and
+    # outside the read-only release so persistent data survives switches.
+    exec "${SYSTEMD_RUN}" \
+      --unit="${unit}" \
+      --collect \
+      --property=Type=simple \
+      --property=DynamicUser=yes \
+      --property=SupplementaryGroups="${APP_GROUP}" \
+      --property=WorkingDirectory="${RELEASE_DIR}" \
+      --property=EnvironmentFile="${env_file}" \
+      --property=NoNewPrivileges=yes \
+      --property=ProtectSystem=strict \
+      --property=ProtectHome=yes \
+      --property=PrivateTmp=yes \
+      --property=ProtectKernelTunables=yes \
+      --property=ProtectKernelModules=yes \
+      --property=ProtectControlGroups=yes \
+      --property=RestrictSUIDSGID=yes \
+      --property=CapabilityBoundingSet= \
+      --property=RestrictNamespaces=yes \
+      --property=PrivateDevices=yes \
+      --property=PrivateIPC=yes \
+      --property=RemoveIPC=yes \
+      --property=LockPersonality=yes \
+      --property=RestrictRealtime=yes \
+      --property="RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK" \
+      --property=UMask=0007 \
+      --property=ReadOnlyPaths="${RELEASE_DIR}" \
+      --property=ReadWritePaths="${STATE_DIR} ${CACHE_DIR}" \
+      --property=MemoryMax="${MEMORY_MAX}" \
+      --property=CPUQuota="${CPU_QUOTA}" \
+      --property=TasksMax="${TASKS_MAX}" \
+      --property=Restart=on-failure \
+      --property=RestartSec=3 \
+      --property=StandardOutput="append:${log_file}" \
+      --property=StandardError="append:${log_file}" \
+      --setenv=HOME="${STATE_DIR}" \
+      --setenv=XDG_CACHE_HOME="${CACHE_DIR}" \
+      --setenv=PORT="$4" \
+      -- "${entry}"
+    ;;
+  stop)
+    [ "$#" -eq 1 ] || fail "usage: stop <unit>"
+    validate_unit "$1"
+    "${SYSTEMCTL}" stop "$1" >/dev/null 2>&1 || true
+    "${SYSTEMCTL}" reset-failed "$1" >/dev/null 2>&1 || true
+    ;;
+  active)
+    [ "$#" -eq 1 ] || fail "usage: active <unit>"
+    validate_unit "$1"
+    "${SYSTEMCTL}" is-active --quiet "$1"
+    ;;
+  *)
+    fail "unknown command: ${command}"
+    ;;
+esac

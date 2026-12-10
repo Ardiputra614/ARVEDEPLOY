@@ -1,0 +1,813 @@
+#!/bin/sh
+# Privileged build helper for ARVEDEPLOY source deployments.
+#
+# The worker runs as the unprivileged `arvedeploy` user and invokes this helper
+# through sudo. Repository build code runs inside a transient systemd unit as a
+# DynamicUser (a fresh UID that no other build or application shares), with
+# only the `arvedeploy-apps` group for access to its own workspace. The rest of
+# /var/lib/arvedeploy, /var/cache/arvedeploy and /etc/arvedeploy is hidden, so
+# one project's build cannot read or modify another project's workspace,
+# releases, application state or control-plane secrets.
+set -eu
+
+SYSTEMD_RUN="${ARVEDEPLOY_SYSTEMD_RUN:-/usr/bin/systemd-run}"
+GIT_BIN="${ARVEDEPLOY_GIT_BIN:-git}"
+NPM_BIN="${ARVEDEPLOY_NPM_BIN:-npm}"
+GO_BIN="${ARVEDEPLOY_GO_BIN:-go}"
+BUILDS_ROOT="${ARVEDEPLOY_BUILDS_ROOT:-/var/lib/arvedeploy/builds}"
+APP_GROUP="arvedeploy-apps"
+TOOLCHAIN_DIR="${ARVEDEPLOY_TOOLCHAIN_DIR:-/opt/arvedeploy-toolchain}"
+BUILD_PATH="${TOOLCHAIN_DIR}/go/bin:${TOOLCHAIN_DIR}/node/bin:${TOOLCHAIN_DIR}/php/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin"
+COMPOSER_BIN="${ARVEDEPLOY_COMPOSER_BIN:-composer}"
+CURL_BIN="${ARVEDEPLOY_CURL_BIN:-curl}"
+PHP_BIN="${ARVEDEPLOY_PHP_BIN:-php}"
+TOOLCHAIN_HELPER="${ARVEDEPLOY_TOOLCHAIN_HELPER:-/usr/local/sbin/arvedeploy-toolchain}"
+MEMORY_MAX="${ARVEDEPLOY_BUILD_MEMORY_MAX:-1G}"
+CPU_QUOTA="${ARVEDEPLOY_BUILD_CPU_QUOTA:-200%}"
+TASKS_MAX="${ARVEDEPLOY_BUILD_TASKS_MAX:-256}"
+RUNTIME_MAX="${ARVEDEPLOY_BUILD_TIMEOUT_SEC:-1200}"
+
+fail() {
+  echo "arvedeploy-build: $*" >&2
+  exit 2
+}
+
+lower() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+validate_sha() {
+  case "$1" in
+    *[!0-9a-fA-F]*|'') fail "invalid commit sha" ;;
+  esac
+  [ "${#1}" -eq 40 ] || fail "commit sha must be 40 characters"
+}
+
+validate_branch() {
+  case "$1" in
+    ''|*[!A-Za-z0-9._/-]*|*..*|*//*|*/|/*) fail "invalid branch name" ;;
+  esac
+  [ "${#1}" -le 250 ] || fail "branch name is too long"
+  case "$1" in
+    -*) fail "invalid branch name" ;;
+  esac
+  old_ifs="${IFS}"
+  IFS='/'
+  for part in $1; do
+    case "${part}" in
+      ''|.*|*.lock) IFS="${old_ifs}"; fail "invalid branch name" ;;
+    esac
+  done
+  IFS="${old_ifs}"
+}
+
+validate_repo_url() {
+  case "$1" in
+    https://github.com/*/*.git) ;;
+    *) fail "only https://github.com/<owner>/<repo>.git is supported" ;;
+  esac
+  case "$1" in
+    *[!A-Za-z0-9._:/-]*) fail "invalid repository URL" ;;
+  esac
+  repo_path="${1#https://github.com/}"
+  owner="${repo_path%%/*}"
+  name="${repo_path#*/}"
+  name="${name%.git}"
+  case "${owner}" in ''|*[!A-Za-z0-9._-]*) fail "invalid repository owner" ;; esac
+  case "${name}" in ''|*[!A-Za-z0-9._-]*|*/*) fail "invalid repository name" ;; esac
+}
+
+canonical_workspace() {
+  [ -d "$1" ] || fail "build workspace does not exist"
+  real="$(realpath -e "$1")"
+  case "${real}" in
+    "${BUILDS_ROOT}"/*) ;;
+    *) fail "build workspace is outside ${BUILDS_ROOT}" ;;
+  esac
+  [ "${real}" != "${BUILDS_ROOT}" ] || fail "invalid build workspace"
+  printf '%s' "${real}"
+}
+
+read_token() {
+  token_file="$1"
+  if [ "${token_file}" = "-" ]; then
+    return 0
+  fi
+  [ -f "${token_file}" ] || fail "token file not found"
+  if [ -L "${token_file}" ]; then
+    fail "token file must not be a symlink"
+  fi
+  real="$(realpath -e "${token_file}")"
+  case "${real}" in
+    "${BUILDS_ROOT}"/*) ;;
+    *) fail "token file is outside ${BUILDS_ROOT}" ;;
+  esac
+  mode="$(stat -c '%a' "${real}")"
+  case "${mode}" in
+    600|640) ;;
+    *) fail "token file must be mode 0600 or 0640" ;;
+  esac
+  # A hardlink could point at a file the caller cannot otherwise read. Only a
+  # single-link file owned by root, the worker, or the invoking user is allowed.
+  links="$(stat -c '%h' "${real}")"
+  [ "${links}" = "1" ] || fail "token file must not be hardlinked"
+  owner="$(stat -c '%u' "${real}")"
+  case "${owner}" in
+    0|"$(id -u)") ;;
+    *) [ "${owner}" = "${SUDO_UID:-}" ] || fail "token file has an unexpected owner" ;;
+  esac
+  token="$(cat "${real}")"
+  case "${token}" in
+    ''|*[![:print:]]*) fail "token file contains invalid characters" ;;
+  esac
+  if printf '%s' "${token}" | grep -q '[[:space:]]'; then
+    fail "token file must contain a single token"
+  fi
+  printf '%s' "${token}"
+}
+
+prepare_workspace() {
+  # The app user builds in a directory it owns, while the worker keeps read
+  # access for packaging. Only root can change ownership.
+  if [ "$(id -u)" -eq 0 ] && getent group "${APP_GROUP}" >/dev/null 2>&1; then
+    parent="$(dirname "${WORKSPACE}")"
+    # The project directory holds token files. Give the app group traversal
+    # only (no list/write) so it can reach the workspace without being able to
+    # tamper with credentials.
+    chgrp "${APP_GROUP}" "${parent}"
+    chmod 0710 "${parent}"
+    chgrp -R "${APP_GROUP}" "${WORKSPACE}"
+    # setgid on every directory: files the (dynamic) build user creates keep
+    # the shared group, so the worker can package the build output.
+    find "${WORKSPACE}" -type d -exec chmod g+rwxs {} +
+    find "${WORKSPACE}" -type f -exec chmod g+rw {} +
+    chmod 2770 "${WORKSPACE}"
+  fi
+}
+
+git_env() {
+  # Build a clean git environment. The token, when present, is supplied through
+  # git's configuration environment rather than the command line so it does not
+  # appear in the process list.
+  if [ -n "${TOKEN}" ]; then
+    auth="$(printf 'x-access-token:%s' "${TOKEN}" | base64 | tr -d '\n')"
+  fi
+}
+
+# Git runs as root here while the workspace is owned by the worker user, so
+# git's "dubious ownership" guard must be told this one workspace is expected.
+run_git() {
+  if [ -n "${TOKEN}" ]; then
+    env -i PATH="${BUILD_PATH}" HOME="${WORKSPACE:-/tmp}" \
+      GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
+      GIT_LFS_SKIP_SMUDGE=1 GIT_OPTIONAL_LOCKS=0 \
+      GIT_CONFIG_COUNT=1 \
+      GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+      GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+      "${GIT_BIN}" -c core.hooksPath=/dev/null -c protocol.file.allow=never \
+      -c safe.directory="${WORKSPACE:-/nonexistent}" \
+      -c submodule.recurse=false -c advice.detachedHead=false "$@"
+  else
+    env -i PATH="${BUILD_PATH}" HOME="${WORKSPACE:-/tmp}" \
+      GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 \
+      GIT_LFS_SKIP_SMUDGE=1 GIT_OPTIONAL_LOCKS=0 \
+      "${GIT_BIN}" -c core.hooksPath=/dev/null -c protocol.file.allow=never \
+      -c safe.directory="${WORKSPACE:-/nonexistent}" \
+      -c submodule.recurse=false -c advice.detachedHead=false "$@"
+  fi
+}
+
+run_sandbox() {
+  # Direct execution is a test-only escape hatch and is never honoured as root;
+  # repository code must always run inside the systemd sandbox in production.
+  if [ "${ARVEDEPLOY_BUILD_DIRECT:-0}" = "1" ] && [ "$(id -u)" -ne 0 ]; then
+    set +e
+    (
+      cd "${WORKSPACE}"
+      env -i \
+        PATH="${BUILD_PATH}" \
+        HOME="${WORKSPACE}" \
+        CI=true \
+        NODE_ENV=production \
+        TMPDIR="${WORKSPACE}/.tmp" \
+        GOCACHE="${WORKSPACE}/.cache/go-build" \
+        GOPATH="${WORKSPACE}/.cache/gopath" \
+        GOMODCACHE="${WORKSPACE}/.cache/gopath/pkg/mod" \
+        GOTOOLCHAIN=local \
+        CGO_ENABLED=0 \
+        npm_config_cache="${WORKSPACE}/.cache/npm" \
+        npm_config_update_notifier=false \
+        COMPOSER_HOME="${WORKSPACE}/.cache/composer" \
+        COMPOSER_NO_INTERACTION=1 \
+        "$@"
+    )
+    status=$?
+    set -e
+    return "${status}"
+  fi
+
+  ws_hash="$(printf '%s' "${WORKSPACE}" | sha256sum | cut -c1-8)"
+  unit="arvedeploy-build-$$-${ws_hash}"
+  # Hide every ARVEDEPLOY data tree, then bind back only this workspace.
+  # Each hidden tree becomes its own property placed before "--", so paths are
+  # never word-split.
+  set -- -- /usr/bin/env "$@"
+  seen=" "
+  for dir in /var/lib/arvedeploy /var/cache/arvedeploy "${BUILDS_ROOT}"; do
+    [ -d "${dir}" ] || continue
+    case "${seen}" in *" ${dir} "*) continue ;; esac
+    seen="${seen}${dir} "
+    set -- --property=TemporaryFileSystem="${dir}:ro" "$@"
+  done
+  "${SYSTEMD_RUN}" \
+    --unit="${unit}" \
+    --wait --collect --pipe --quiet \
+    --property=Type=exec \
+    --property=DynamicUser=yes \
+    --property=User="arvedeploy-b-${ws_hash}" \
+    --property=SupplementaryGroups="${APP_GROUP}" \
+    --property=WorkingDirectory="${WORKSPACE}" \
+    --property=BindPaths="${WORKSPACE}" \
+    --property=InaccessiblePaths=-/etc/arvedeploy \
+    --property=ProtectProc=invisible \
+    --property=ProcSubset=pid \
+    --property=NoNewPrivileges=yes \
+    --property=ProtectSystem=strict \
+    --property=ProtectHome=yes \
+    --property=PrivateTmp=yes \
+    --property=ProtectKernelTunables=yes \
+    --property=ProtectKernelModules=yes \
+    --property=ProtectControlGroups=yes \
+    --property=RestrictSUIDSGID=yes \
+    --property=CapabilityBoundingSet= \
+    --property=RestrictNamespaces=yes \
+    --property=PrivateDevices=yes \
+    --property=PrivateIPC=yes \
+    --property=RemoveIPC=yes \
+    --property=LockPersonality=yes \
+    --property=RestrictRealtime=yes \
+    --property="RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK" \
+    --property=ReadWritePaths="${WORKSPACE}" \
+    --property=MemoryMax="${MEMORY_MAX}" \
+    --property=MemorySwapMax=0 \
+    --property=CPUQuota="${CPU_QUOTA}" \
+    --property=TasksMax="${TASKS_MAX}" \
+    --property=RuntimeMaxSec="${RUNTIME_MAX}" \
+    --property=UMask=0027 \
+    --setenv=PATH="${BUILD_PATH}" \
+    --setenv=HOME="${WORKSPACE}" \
+    --setenv=CI=true \
+    --setenv=NODE_ENV=production \
+    --setenv=NEXT_TELEMETRY_DISABLED=1 \
+    --setenv=TMPDIR="${WORKSPACE}/.tmp" \
+    --setenv=GOCACHE="${WORKSPACE}/.cache/go-build" \
+    --setenv=GOPATH="${WORKSPACE}/.cache/gopath" \
+    --setenv=GOMODCACHE="${WORKSPACE}/.cache/gopath/pkg/mod" \
+    --setenv=GOTOOLCHAIN=local \
+    --setenv=CGO_ENABLED=0 \
+    --setenv=npm_config_cache="${WORKSPACE}/.cache/npm" \
+    --setenv=npm_config_update_notifier=false \
+    --setenv=COMPOSER_HOME="${WORKSPACE}/.cache/composer" \
+    --setenv=COMPOSER_NO_INTERACTION=1 \
+    "$@"
+}
+
+validate_relative_dir() {
+  case "$1" in
+    ''|.|..|/*|*/|*..*|*[!A-Za-z0-9._/-]*) fail "invalid output directory" ;;
+  esac
+}
+
+validate_build_target() {
+  if [ "$1" = "." ]; then
+    return 0
+  fi
+  target="${1#./}"
+  case "${target}" in
+    ''|/*|*..*|*[!A-Za-z0-9._/-]*) fail "invalid build target" ;;
+  esac
+  case "${target}" in
+    -*) fail "invalid build target" ;;
+  esac
+}
+
+command="${1:-}"
+[ -n "${command}" ] || fail "missing command"
+shift || true
+
+case "${command}" in
+  resolve)
+    [ "$#" -eq 3 ] || fail "usage: resolve <repo-url> <branch> <token-file|->"
+    validate_repo_url "$1"
+    validate_branch "$2"
+    TOKEN="$(read_token "$3")"
+    [ "$3" = "-" ] || rm -f -- "$3"
+    auth=""
+    git_env
+    output="$(run_git ls-remote --heads "$1" "refs/heads/$2")"
+    sha="$(printf '%s\n' "${output}" | awk 'NR==1 {print $1}')"
+    validate_sha "${sha}"
+    printf '%s\n' "$(lower "${sha}")"
+    ;;
+  checkout)
+    [ "$#" -eq 4 ] || fail "usage: checkout <workspace> <repo-url> <sha> <token-file|->"
+    WORKSPACE="$(canonical_workspace "$1")"
+    validate_repo_url "$2"
+    sha="$(lower "$3")"
+    validate_sha "${sha}"
+    TOKEN="$(read_token "$4")"
+    auth=""
+    git_env
+    prepare_workspace
+    find "${WORKSPACE}" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+    run_git init -q "${WORKSPACE}"
+    run_git -C "${WORKSPACE}" remote add origin "$2"
+    run_git -C "${WORKSPACE}" fetch --depth=1 --no-tags origin "${sha}"
+    run_git -C "${WORKSPACE}" checkout -q --detach FETCH_HEAD
+    head_sha="$(run_git -C "${WORKSPACE}" rev-parse HEAD)"
+    [ "$(lower "${head_sha}")" = "${sha}" ] || fail "checked out commit does not match requested sha"
+    # Git ran as root. Hand the checked-out tree to the build user before the
+    # sandboxed build step.
+    prepare_workspace
+    [ "$4" = "-" ] || rm -f -- "$4"
+    ;;
+  run)
+    [ "$#" -eq 4 ] || fail "usage: run <workspace> <react-static|go-binary|nextjs-node|laravel|wordpress> <output-dir> <build-target>"
+    WORKSPACE="$(canonical_workspace "$1")"
+    preset="$2"
+    output_dir="$3"
+    build_target="$4"
+    case "${preset}" in
+      react-static)
+        validate_relative_dir "${output_dir}"
+        ;;
+      go-binary)
+        validate_build_target "${build_target}"
+        ;;
+      nextjs-node|laravel|wordpress)
+        ;;
+      *)
+        fail "unsupported build preset: ${preset}"
+        ;;
+    esac
+    prepare_workspace
+    mkdir -p "${WORKSPACE}/.tmp" "${WORKSPACE}/.cache/go-build" \
+      "${WORKSPACE}/.cache/gopath" "${WORKSPACE}/.cache/npm" \
+      "${WORKSPACE}/.cache/composer" "${WORKSPACE}/out"
+    # These directories are created by root. The build runs as a DynamicUser
+    # whose UID is not known in advance, so access goes through the group.
+    if [ "$(id -u)" -eq 0 ] && getent group "${APP_GROUP}" >/dev/null 2>&1; then
+      chown -R "root:${APP_GROUP}" \
+        "${WORKSPACE}/.tmp" "${WORKSPACE}/.cache" "${WORKSPACE}/out"
+    fi
+    # Every directory in these trees (including .cache/go-build and
+    # .cache/gopath created above) must be group-writable for the build user.
+    find "${WORKSPACE}/.tmp" "${WORKSPACE}/.cache" "${WORKSPACE}/out" -type d -exec chmod 2770 {} +
+
+    # Install a missing toolchain on demand (pinned, checksum verified). Only
+    # root can; tests provide fake tools on PATH instead.
+    if [ "$(id -u)" -eq 0 ] && [ -x "${TOOLCHAIN_HELPER}" ]; then
+      case "${preset}" in
+        go-binary) "${TOOLCHAIN_HELPER}" ensure go >&2 ;;
+        react-static|nextjs-node) "${TOOLCHAIN_HELPER}" ensure node >&2 ;;
+        laravel|wordpress)
+          "${TOOLCHAIN_HELPER}" ensure php >&2
+          [ ! -f "${WORKSPACE}/package.json" ] || "${TOOLCHAIN_HELPER}" ensure node >&2
+          ;;
+      esac
+    fi
+
+    if [ "${preset}" = "laravel" ]; then
+      [ -f "${WORKSPACE}/composer.json" ] || fail "composer.json not found at repository root"
+      [ -f "${WORKSPACE}/artisan" ] || fail "artisan not found at repository root; is this a Laravel app?"
+      [ -f "${WORKSPACE}/public/index.php" ] || fail "public/index.php not found"
+      # bootstrap/cache must exist for package discovery during install.
+      run_sandbox /bin/sh -c 'mkdir -p bootstrap/cache'
+      run_sandbox "${COMPOSER_BIN}" install --no-dev --prefer-dist --optimize-autoloader \
+        --no-interaction --no-progress
+      if [ -f "${WORKSPACE}/package.json" ]; then
+        if [ -f "${WORKSPACE}/package-lock.json" ]; then
+          run_sandbox "${NPM_BIN}" ci --include=dev --no-audit --no-fund
+        else
+          run_sandbox "${NPM_BIN}" install --include=dev --no-audit --no-fund
+        fi
+        run_sandbox "${NPM_BIN}" run build
+      fi
+    fi
+
+    if [ "${preset}" = "wordpress" ]; then
+      if [ -f "${WORKSPACE}/wp-load.php" ]; then
+        wp_layout=full
+      elif [ -d "${WORKSPACE}/wp-content" ]; then
+        wp_layout=content
+      else
+        fail "WordPress repository must contain WordPress (wp-load.php) or a wp-content directory at its root"
+      fi
+      if [ -f "${WORKSPACE}/composer.json" ]; then
+        run_sandbox "${COMPOSER_BIN}" install --no-dev --prefer-dist --optimize-autoloader \
+          --no-interaction --no-progress
+      fi
+      if [ -f "${WORKSPACE}/package.json" ] && grep -q '"build"[[:space:]]*:' "${WORKSPACE}/package.json"; then
+        if [ -f "${WORKSPACE}/package-lock.json" ]; then
+          run_sandbox "${NPM_BIN}" ci --include=dev --no-audit --no-fund
+        else
+          run_sandbox "${NPM_BIN}" install --include=dev --no-audit --no-fund
+        fi
+        run_sandbox "${NPM_BIN}" run build
+      fi
+      if [ "${wp_layout}" = content ]; then
+        # Latest stable core from wordpress.org. Every core file is checked
+        # against the per-file checksums api.wordpress.org publishes for that
+        # version (what "wp core verify-checksums" uses). Runs in the sandbox.
+        cat > "${WORKSPACE}/.tmp/wpverify.php" <<'WPVERIFY'
+<?php
+// usage: wpverify.php <core-dir> <checksums.json>
+$data = json_decode((string) file_get_contents($argv[2]), true);
+$sums = is_array($data) ? ($data['checksums'] ?? null) : null;
+if (!is_array($sums) || count($sums) < 100) {
+    fwrite(STDERR, "api.wordpress.org returned no checksums for this version\n");
+    exit(1);
+}
+$bad = [];
+foreach ($sums as $file => $md5) {
+    $path = $argv[1] . '/' . $file;
+    if (!is_file($path) || md5_file($path) !== $md5) {
+        $bad[] = $file;
+    }
+}
+if ($bad) {
+    fwrite(STDERR, 'WordPress core checksum mismatch (' . count($bad) . ' files), e.g. ' . implode(', ', array_slice($bad, 0, 5)) . "\n");
+    exit(1);
+}
+echo 'verified ' . count($sums) . " core files\n";
+WPVERIFY
+        run_sandbox /bin/sh -c '
+          set -e
+          rm -rf .tmp/wpcore && mkdir -p .tmp/wpcore
+          v="$("$1" -fsSL --retry 3 https://api.wordpress.org/core/version-check/1.7/ \
+            | grep -o "\"current\":\"[0-9][0-9.]*\"" | head -n1 | tr -dc "0-9.")"
+          case "$v" in ""|*[!0-9.]*) echo "could not resolve the latest WordPress version" >&2; exit 1 ;; esac
+          "$1" -fsSL --retry 3 "https://wordpress.org/wordpress-$v.tar.gz" -o .tmp/wpcore/core.tgz
+          "$1" -fsSL --retry 3 "https://api.wordpress.org/core/checksums/1.0/?version=$v&locale=en_US" -o .tmp/wpcore/checksums.json
+          tar -xzf .tmp/wpcore/core.tgz -C .tmp/wpcore --no-same-owner --no-same-permissions
+          [ -f .tmp/wpcore/wordpress/wp-load.php ] || { echo "WordPress archive has no wp-load.php" >&2; exit 1; }
+          "$2" .tmp/wpverify.php .tmp/wpcore/wordpress .tmp/wpcore/checksums.json
+          echo "WordPress core $v"
+        ' wpcore "${CURL_BIN}" "${PHP_BIN}"
+      fi
+    fi
+
+    if [ "${preset}" = "react-static" ] || [ "${preset}" = "nextjs-node" ]; then
+      [ -f "${WORKSPACE}/package.json" ] || fail "package.json not found at repository root"
+      # NODE_ENV=production is set for the build, which makes npm skip
+      # devDependencies; build tools (vite, typescript, tailwind, next's
+      # peers) normally live there, so include them explicitly.
+      if [ -f "${WORKSPACE}/package-lock.json" ]; then
+        run_sandbox "${NPM_BIN}" ci --include=dev --no-audit --no-fund
+      else
+        run_sandbox "${NPM_BIN}" install --include=dev --no-audit --no-fund
+      fi
+      run_sandbox "${NPM_BIN}" run build
+    fi
+
+    if [ "${preset}" = "nextjs-node" ]; then
+      standalone="${WORKSPACE}/.next/standalone"
+      [ -f "${standalone}/server.js" ] || fail "Next.js build did not produce .next/standalone/server.js; set output: 'standalone' in next.config"
+      # Assemble the runnable app inside the sandbox: following symlinks as
+      # root could copy files from outside the workspace into the artifact.
+      run_sandbox /bin/sh -c '
+        set -e
+        rm -rf out/app
+        mkdir -p out/app
+        # Workspace directories are setgid (shared group). cp passes the
+        # source mode, setgid included, to mkdir, which RestrictSUIDSGID
+        # rejects with EPERM. Drop the bit on the sources; the copies still
+        # inherit the group from out/app.
+        for src in .next/standalone .next/static public; do
+          if [ -d "$src" ]; then find -L "$src" -type d -perm -2000 -exec chmod g-s {} +; fi
+        done
+        cp -RL .next/standalone/. out/app/
+        if [ -d .next/static ]; then mkdir -p out/app/.next && cp -RL .next/static out/app/.next/static; fi
+        if [ -d public ]; then cp -RL public out/app/public; fi
+      '
+      [ -f "${WORKSPACE}/out/app/server.js" ] || fail "Next.js standalone output could not be assembled"
+      # cp -L dereferenced every link; refuse anything that is still one.
+      if [ -n "$(find "${WORKSPACE}/out/app" -type l -print -quit)" ]; then
+        fail "Next.js output contains symlinks"
+      fi
+      # The worker packages this tree and is not in the app group (same as
+      # react-static output): make it world-readable inside the private
+      # workspace.
+      find "${WORKSPACE}/out/app" -type f -exec chmod a+r {} +
+      find "${WORKSPACE}/out/app" -type d -exec chmod a+rx {} +
+      # Fixed launcher written by root: binds to loopback (nginx proxies to
+      # it) and finds Node in the ARVEDEPLOY toolchain or the system.
+      cat > "${WORKSPACE}/out/app/start" <<LAUNCHER
+#!/bin/sh
+cd "\$(dirname "\$0")" || exit 1
+export HOSTNAME=127.0.0.1
+export NODE_ENV=production
+export NEXT_TELEMETRY_DISABLED=1
+export PATH="${TOOLCHAIN_DIR}/node/bin:/usr/local/bin:/usr/bin:/bin"
+exec node server.js
+LAUNCHER
+      chmod 0755 "${WORKSPACE}/out/app/start"
+    elif [ "${preset}" = "laravel" ]; then
+      # Copy the app without VCS data, dependencies only needed at build time,
+      # local secrets or build scratch. tar -h follows links inside the
+      # sandbox (never as root); --mode drops setuid/setgid, which
+      # RestrictSUIDSGID would refuse on extract.
+      run_sandbox /bin/sh -c '
+        set -e
+        rm -rf out/app
+        mkdir -p out/app
+        tar -ch --mode="u+rw,ug-s" \
+          --exclude=./.git --exclude=./node_modules --exclude=./out \
+          --exclude=./.cache --exclude=./.tmp --exclude=./.env \
+          --exclude=./storage/logs --exclude=./storage/framework \
+          --exclude="./bootstrap/cache/*.php" \
+          . | tar -x -C out/app --no-same-owner --no-same-permissions
+      '
+      [ -f "${WORKSPACE}/out/app/artisan" ] || fail "Laravel output could not be assembled"
+      [ -f "${WORKSPACE}/out/app/vendor/autoload.php" ] || fail "composer install produced no vendor/autoload.php"
+      if [ -n "$(find "${WORKSPACE}/out/app" -type l -print -quit)" ]; then
+        fail "Laravel output contains symlinks"
+      fi
+      # FrankenPHP site, written by root: loopback only, no admin API, no
+      # automatic HTTPS (nginx terminates TLS).
+      cat > "${WORKSPACE}/out/app/.arvedeploy-Caddyfile" <<'CADDY'
+{
+	admin off
+	auto_https off
+	frankenphp
+}
+
+http://:{$PORT} {
+	bind 127.0.0.1
+	root * public
+	encode zstd br gzip
+	php_server
+}
+CADDY
+      cat > "${WORKSPACE}/out/app/start" <<LAUNCHER
+#!/bin/sh
+# ARVEDEPLOY Laravel launcher (generated). The release directory is
+# read-only; everything Laravel writes goes to the project state directory
+# (\$HOME), shared by releases so uploads, sessions and SQLite data persist.
+set -e
+cd "\$(dirname "\$0")" || exit 1
+REL_ID="\$(basename "\$(pwd)")"
+export PATH="${TOOLCHAIN_DIR}/php/bin:/usr/local/bin:/usr/bin:/bin"
+export PHP_BINARY="${TOOLCHAIN_DIR}/php/bin/php"
+: "\${HOME:?HOME must be the project state directory}"
+S="\${HOME}/laravel"
+C="\${S}/releases/\${REL_ID}"
+mkdir -p "\${S}/storage/app/public" "\${S}/storage/framework/cache/data" \\
+  "\${S}/storage/framework/sessions" "\${S}/storage/framework/views" \\
+  "\${S}/storage/logs" "\${C}/views"
+export LARAVEL_STORAGE_PATH="\${S}/storage"
+# Bootstrap caches are per release: an old and a new release overlap during a
+# switch and must not read each other's cached config or routes.
+export APP_SERVICES_CACHE="\${C}/services.php"
+export APP_PACKAGES_CACHE="\${C}/packages.php"
+export APP_CONFIG_CACHE="\${C}/config.php"
+export APP_ROUTES_CACHE="\${C}/routes-v7.php"
+export APP_EVENTS_CACHE="\${C}/events.php"
+export VIEW_COMPILED_PATH="\${C}/views"
+export APP_ENV="\${APP_ENV:-production}"
+export APP_DEBUG="\${APP_DEBUG:-false}"
+export LOG_CHANNEL="\${LOG_CHANNEL:-stderr}"
+if [ -z "\${APP_KEY:-}" ]; then
+  if [ ! -s "\${S}/app_key" ]; then
+    # Group-readable: the next release runs as a different user in the
+    # project group.
+    ( umask 027; printf 'base64:%s' "\$(head -c 32 /dev/urandom | base64)" > "\${S}/app_key.tmp" )
+    mv "\${S}/app_key.tmp" "\${S}/app_key"
+  fi
+  APP_KEY="\$(cat "\${S}/app_key")"
+  export APP_KEY
+fi
+if [ "\${DB_CONNECTION:-sqlite}" = sqlite ] && [ -z "\${DB_DATABASE:-}" ]; then
+  export DB_DATABASE="\${S}/database.sqlite"
+  [ -f "\${DB_DATABASE}" ] || : > "\${DB_DATABASE}"
+fi
+# Remove caches of releases that are gone.
+for d in "\${S}"/releases/*; do
+  [ -d "\$d" ] || continue
+  [ -d "../\$(basename "\$d")" ] || rm -rf "\$d"
+done
+php artisan package:discover --ansi >/dev/null
+if [ "\${ARV_LARAVEL_MIGRATE:-1}" = 1 ]; then
+  php artisan migrate --force --no-interaction
+fi
+if [ "\${ARV_LARAVEL_OPTIMIZE:-1}" = 1 ]; then
+  php artisan optimize || echo "arvedeploy: php artisan optimize failed; running without caches" >&2
+fi
+# One scheduler per project: the new release waits for the old one to stop.
+if [ "\${ARV_LARAVEL_SCHEDULER:-1}" = 1 ]; then
+  ( while :; do flock "\${S}/scheduler.lock" php artisan schedule:work || true; sleep 5; done ) &
+fi
+if [ "\${ARV_LARAVEL_QUEUE:-1}" = 1 ] && [ "\${QUEUE_CONNECTION:-database}" != sync ]; then
+  ( while :; do php artisan queue:work --sleep=3 --tries=3 --max-time=3600 || true; sleep 2; done ) &
+fi
+exec frankenphp run --config "\$(pwd)/.arvedeploy-Caddyfile" --adapter caddyfile
+LAUNCHER
+      chmod 0755 "${WORKSPACE}/out/app/start"
+      find "${WORKSPACE}/out/app" -type f -exec chmod a+r {} +
+      find "${WORKSPACE}/out/app" -type d -exec chmod a+rx {} +
+    elif [ "${preset}" = "wordpress" ]; then
+      # Assemble in the sandbox: core first (when downloaded), then the
+      # repository on top. Uploads and caches never come from Git.
+      run_sandbox /bin/sh -c '
+        set -e
+        rm -rf out/app
+        mkdir -p out/app
+        if [ -d .tmp/wpcore/wordpress ]; then
+          tar -C .tmp/wpcore/wordpress -c --mode="u+rw,ug-s" . | tar -x -C out/app --no-same-owner --no-same-permissions
+        fi
+        tar -ch --mode="u+rw,ug-s" \
+          --exclude=./.git --exclude=./node_modules --exclude=./out \
+          --exclude=./.cache --exclude=./.tmp --exclude=./.env \
+          --exclude=./wp-content/uploads --exclude=./wp-content/cache \
+          --exclude=./wp-content/upgrade \
+          . | tar -x -C out/app --no-same-owner --no-same-permissions
+      '
+      [ -f "${WORKSPACE}/out/app/wp-load.php" ] || fail "WordPress output could not be assembled"
+      if [ -n "$(find "${WORKSPACE}/out/app" -type l -print -quit)" ]; then
+        fail "WordPress output contains symlinks"
+      fi
+      app="${WORKSPACE}/out/app"
+      if [ ! -f "${app}/wp-config.php" ]; then
+        cat > "${app}/wp-config.php" <<'WPCONFIG'
+<?php
+// Generated by ARVEDEPLOY. Settings come from the project's environment
+// variables (Environment tab); the release directory is read-only.
+$arv_env = static function (string $key, $default = null) {
+    $v = getenv($key);
+    return ($v === false || $v === '') ? $default : $v;
+};
+define('DB_NAME', $arv_env('DB_DATABASE', $arv_env('DB_NAME', '')));
+define('DB_USER', $arv_env('DB_USERNAME', $arv_env('DB_USER', '')));
+define('DB_PASSWORD', $arv_env('DB_PASSWORD', ''));
+define('DB_HOST', $arv_env('DB_HOST', '127.0.0.1') . (($arv_port = $arv_env('DB_PORT')) ? ':' . $arv_port : ''));
+define('DB_CHARSET', 'utf8mb4');
+define('DB_COLLATE', '');
+$table_prefix = $arv_env('WP_TABLE_PREFIX', 'wp_');
+
+// Keys and salts: environment first, else generated once per project.
+foreach (['AUTH_KEY', 'SECURE_AUTH_KEY', 'LOGGED_IN_KEY', 'NONCE_KEY', 'AUTH_SALT', 'SECURE_AUTH_SALT', 'LOGGED_IN_SALT', 'NONCE_SALT'] as $arv_key) {
+    if (($arv_val = $arv_env($arv_key)) !== null) {
+        define($arv_key, $arv_val);
+    }
+}
+if (($arv_home = $arv_env('HOME')) && is_readable($arv_home . '/wordpress/salts.php')) {
+    require $arv_home . '/wordpress/salts.php';
+}
+
+if (($arv_val = $arv_env('WP_HOME')) !== null) {
+    define('WP_HOME', $arv_val);
+}
+if (($arv_val = $arv_env('WP_SITEURL')) !== null) {
+    define('WP_SITEURL', $arv_val);
+}
+// Nginx terminates TLS.
+if (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https') {
+    $_SERVER['HTTPS'] = 'on';
+}
+
+define('WP_DEBUG', $arv_env('WP_DEBUG') === 'true');
+// Code is deployed from Git into a read-only release: no installs or edits
+// from wp-admin, no self-updates (redeploy to update WordPress core).
+define('DISALLOW_FILE_MODS', true);
+define('DISALLOW_FILE_EDIT', true);
+define('AUTOMATIC_UPDATER_DISABLED', true);
+define('WP_AUTO_UPDATE_CORE', false);
+// WP-Cron runs from the ARVEDEPLOY launcher, once per project.
+define('DISABLE_WP_CRON', $arv_env('ARV_WP_CRON', '1') !== '0');
+define('WP_TEMP_DIR', sys_get_temp_dir());
+
+if (!defined('ABSPATH')) {
+    define('ABSPATH', __DIR__ . '/');
+}
+require_once ABSPATH . 'wp-settings.php';
+WPCONFIG
+      fi
+      mkdir -p "${app}/wp-content/mu-plugins"
+      cat > "${app}/wp-content/mu-plugins/arvedeploy-uploads.php" <<'MUPLUGIN'
+<?php
+/*
+ * Plugin Name: ARVEDEPLOY persistent uploads
+ * Description: Stores uploads in the project's persistent directory; the release directory is read-only.
+ */
+add_filter('upload_dir', static function (array $dirs): array {
+    $home = getenv('HOME');
+    if ($home === false || $home === '') {
+        return $dirs;
+    }
+    $base = rtrim($home, '/') . '/wordpress/uploads';
+    $dirs['path'] = $base . $dirs['subdir'];
+    $dirs['basedir'] = $base;
+    return $dirs;
+});
+MUPLUGIN
+      printf '<?php\nheader("Content-Type: text/plain");\necho "ok";\n' > "${app}/arvedeploy-health.php"
+      cat > "${app}/.arvedeploy-Caddyfile" <<'CADDY'
+{
+	admin off
+	auto_https off
+	frankenphp
+}
+
+http://:{$PORT} {
+	bind 127.0.0.1
+	encode zstd br gzip
+
+	@internal path /start /.arvedeploy-Caddyfile /wp-config.php /composer.json /composer.lock /package.json /package-lock.json /.ht*
+
+	# route keeps this order; outside it Caddy sorts directives itself and
+	# would run php_server before the 404 for internal files.
+	route {
+		respond @internal 404
+
+		# Uploads live outside the read-only release and are served as
+		# files only, never executed.
+		handle_path /wp-content/uploads/* {
+			root * {$HOME}/wordpress/uploads
+			file_server
+		}
+
+		root * .
+		php_server
+	}
+}
+CADDY
+      cat > "${app}/start" <<LAUNCHER
+#!/bin/sh
+# ARVEDEPLOY WordPress launcher (generated). Uploads and generated keys live
+# in the project state directory (\$HOME), shared by releases.
+set -e
+cd "\$(dirname "\$0")" || exit 1
+export PATH="${TOOLCHAIN_DIR}/php/bin:/usr/local/bin:/usr/bin:/bin"
+export PHP_BINARY="${TOOLCHAIN_DIR}/php/bin/php"
+: "\${HOME:?HOME must be the project state directory}"
+S="\${HOME}/wordpress"
+mkdir -p "\${S}/uploads"
+if [ ! -s "\${S}/salts.php" ]; then
+  (
+    umask 027
+    {
+      printf '<?php\n'
+      for k in AUTH_KEY SECURE_AUTH_KEY LOGGED_IN_KEY NONCE_KEY AUTH_SALT SECURE_AUTH_SALT LOGGED_IN_SALT NONCE_SALT; do
+        printf "defined('%s') || define('%s', '%s');\n" "\$k" "\$k" "\$(head -c 96 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 64)"
+      done
+    } > "\${S}/salts.php.tmp"
+  )
+  mv "\${S}/salts.php.tmp" "\${S}/salts.php"
+fi
+# WP-Cron once a minute, one runner per project across releases.
+if [ "\${ARV_WP_CRON:-1}" != 0 ]; then
+  ( while :; do flock -n "\${S}/cron.lock" php wp-cron.php >/dev/null 2>&1 || true; sleep 60; done ) &
+fi
+exec frankenphp run --config "\$(pwd)/.arvedeploy-Caddyfile" --adapter caddyfile
+LAUNCHER
+      chmod 0755 "${app}/start"
+      find "${app}" -type f -exec chmod a+r {} +
+      find "${app}" -type d -exec chmod a+rx {} +
+    elif [ "${preset}" = "react-static" ]; then
+      [ -f "${WORKSPACE}/${output_dir}/index.html" ] || fail "build output ${output_dir}/index.html not found"
+      # Root may need to read and package files created by the app user.
+      if [ "$(id -u)" -eq 0 ] && getent group "${APP_GROUP}" >/dev/null 2>&1; then
+        chgrp -R "${APP_GROUP}" "${WORKSPACE}/${output_dir}"
+      fi
+      find "${WORKSPACE}/${output_dir}" -type f -exec chmod a+r {} +
+      find "${WORKSPACE}/${output_dir}" -type d -exec chmod a+rx {} +
+    else
+      [ -f "${WORKSPACE}/go.mod" ] || fail "go.mod not found at repository root"
+      run_sandbox "${GO_BIN}" build -trimpath -buildvcs=false -o "${WORKSPACE}/out/app" "${build_target}"
+      [ -f "${WORKSPACE}/out/app" ] || fail "Go build produced no binary"
+      [ ! -L "${WORKSPACE}/out/app" ] || fail "Go build output must not be a symlink"
+      chmod 0755 "${WORKSPACE}/out/app"
+    fi
+    # Hand the finished workspace back to the worker so it can package the
+    # output. Never leave build trees world-readable/writable: another tenant's
+    # application shares the build user and must not be able to read this tree.
+    if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_UID:-}" ] && [ -n "${SUDO_GID:-}" ]; then
+      chown -R "${SUDO_UID}:${SUDO_GID}" "${WORKSPACE}"
+      find "${WORKSPACE}" -type d -exec chmod 0750 {} +
+      # Keep the executable bit on built binaries so the engine can validate and
+      # package them. Executables must be handled before plain files: setting
+      # every file to 0640 first would erase the bit this step looks for.
+      find "${WORKSPACE}" -type f -perm /111 -exec chmod 0750 {} +
+      find "${WORKSPACE}" -type f ! -perm /111 -exec chmod 0640 {} +
+      chmod 0750 "${WORKSPACE}"
+    fi
+    ;;
+  cleanup)
+    [ "$#" -eq 1 ] || fail "usage: cleanup <workspace>"
+    WORKSPACE="$(canonical_workspace "$1")"
+    rm -rf -- "${WORKSPACE}"
+    ;;
+  *)
+    fail "unknown command: ${command}"
+    ;;
+esac

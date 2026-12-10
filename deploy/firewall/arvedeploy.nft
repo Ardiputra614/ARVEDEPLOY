@@ -1,0 +1,26 @@
+#!/usr/sbin/nft -f
+# ARVEDEPLOY app port guard.
+#
+# Every app process gets a port in 30000-39999 and is meant to be reached only
+# through nginx. Apps that bind 0.0.0.0 (":"+PORT, common in Go) would
+# otherwise be reachable directly from the internet, bypassing nginx, TLS and
+# domain routing. Drop inbound traffic to that range unless it arrives on
+# loopback. Replies to the host's own outbound connections are allowed. This
+# table is separate from ufw/iptables rules and only drops.
+
+# Create-then-delete makes reloading idempotent.
+table inet arvedeploy {}
+delete table inet arvedeploy
+
+table inet arvedeploy {
+	chain input {
+		type filter hook input priority filter; policy accept;
+		iifname "lo" accept
+		# The kernel's ephemeral source ports (32768-60999) overlap this
+		# range: replies to the host's own outbound connections (DNS, git,
+		# HTTPS) must pass. Only new inbound connections are dropped.
+		ct state established,related accept
+		tcp dport 30000-39999 drop
+		udp dport 30000-39999 drop
+	}
+}

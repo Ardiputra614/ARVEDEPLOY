@@ -1,0 +1,840 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ARVEDEPLOY Idempotent Installer (Ubuntu Server LTS 64-bit)
+# Ref: INSTALL.md
+
+LOCK_FILE="/run/arvedeploy-install.lock"
+LOG_FILE="/var/log/arvedeploy-install.log"
+
+DOMAIN=""
+ACCESS_MODE="both"
+SSL_MODE="auto"
+PANEL_PORT_OPT=""
+RELEASE_VERSION="0.1.0"
+NON_INTERACTIVE=false
+SKIP_DOCKER=true
+AUTO_YES=false
+ADMIN_EMAIL=""
+ADMIN_PASSWORD=""
+ACME_EMAIL=""
+GENERATED_ADMIN_PASSWORD=false
+DRY_RUN=false
+SKIP_TOOLCHAIN=false
+REPO_URL="${ARVEDEPLOY_REPO_URL:-https://github.com/Ardiputra614/ARVEDEPLOY.git}"
+REPO_REF="${ARVEDEPLOY_INSTALL_REF:-main}"
+ORIGINAL_ARGS=("$@")
+
+usage() {
+  cat <<EOF
+Usage: sudo bash install.sh [OPTIONS]
+
+One-command install (recommended):
+  curl -fsSL https://raw.githubusercontent.com/Ardiputra614/ARVEDEPLOY/main/scripts/install.sh \\
+    | sudo bash -s -- --domain panel.example.com --admin-email you@example.com --acme-email you@example.com
+
+Options:
+  --domain HOSTNAME          Canonical dashboard domain
+  --access both|domain|ip    Dashboard access mode (default: both)
+  --panel-port PORT|random|classic
+                             Where the panel listens. A port (or "random")
+                             serves it at http://SERVER:PORT/<random entry>,
+                             like aaPanel; "classic" serves it on port 80.
+                             Default: random on a new install, unchanged on
+                             an upgrade. Later: sudo arvedeploy-panel ...
+  --ssl auto|manual|off      SSL mode (default: auto)
+  --release-version VER      Release version to install
+  --admin-email EMAIL        First owner account email (required on first install)
+  --admin-password PASS      First owner password (generated when omitted)
+  --acme-email EMAIL         Let's Encrypt contact email (enables TLS automation)
+  --non-interactive          Run without prompts
+  --skip-docker              Skip Docker Engine installation (default)
+  --yes                      Auto-confirm non-destructive prompts
+  --dry-run                  Preflight checks and print the plan; change nothing
+  --skip-toolchain           Do not download Go/Node.js. Use an existing
+                             toolchain or artifact-only deployments.
+
+Environment:
+  ARVEDEPLOY_REPO_URL        Source repository (default: ${REPO_URL})
+  ARVEDEPLOY_INSTALL_REF     Branch/tag to install (default: ${REPO_REF})
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --domain) DOMAIN="${2:-}"; shift 2 ;;
+    --access) ACCESS_MODE="${2:-both}"; shift 2 ;;
+    --panel-port) PANEL_PORT_OPT="${2:-}"; shift 2 ;;
+    --ssl) SSL_MODE="${2:-auto}"; shift 2 ;;
+    --release-version) RELEASE_VERSION="${2:-0.1.0}"; shift 2 ;;
+    --admin-email) ADMIN_EMAIL="${2:-}"; shift 2 ;;
+    --admin-password) ADMIN_PASSWORD="${2:-}"; shift 2 ;;
+    --acme-email) ACME_EMAIL="${2:-}"; shift 2 ;;
+    --non-interactive) NON_INTERACTIVE=true; shift ;;
+    --skip-docker) SKIP_DOCKER=true; shift ;;
+    --yes) AUTO_YES=true; shift ;;
+    --dry-run) DRY_RUN=true; shift ;;
+    --skip-toolchain) SKIP_TOOLCHAIN=true; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
+  esac
+done
+
+# Locate the source tree. When this script is piped through curl, no local tree
+# exists, so download a shallow copy and re-exec the real installer from it.
+REPO_ROOT=""
+resolve_repo_root() {
+  local candidate=""
+  if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+    candidate="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+  elif [[ -n "${ARVEDEPLOY_BOOTSTRAP_DIR:-}" ]]; then
+    candidate="${ARVEDEPLOY_BOOTSTRAP_DIR}"
+  fi
+  if [[ -n "${candidate}" && -f "${candidate}/backend/go.mod" ]]; then
+    REPO_ROOT="${candidate}"
+    return 0
+  fi
+  return 1
+}
+
+if ! resolve_repo_root; then
+  if ! command -v git >/dev/null 2>&1; then
+    if [[ "${EUID}" -eq 0 && "${DRY_RUN}" != "true" ]]; then
+      apt-get update -qq
+      apt-get install -y -qq git
+    else
+      echo "Error: git is required to download the ARVEDEPLOY source. Install git and retry." >&2
+      exit 1
+    fi
+  fi
+  BOOTSTRAP_DIR="$(mktemp -d /tmp/arvedeploy-src.XXXXXX)"
+  echo "Downloading ARVEDEPLOY ${REPO_REF} from ${REPO_URL}..."
+  if ! git clone --depth 1 --branch "${REPO_REF}" "${REPO_URL}" "${BOOTSTRAP_DIR}" >/dev/null 2>&1; then
+    echo "Error: could not download ${REPO_URL} (ref: ${REPO_REF})." >&2
+    rm -rf "${BOOTSTRAP_DIR}"
+    exit 1
+  fi
+  export ARVEDEPLOY_BOOTSTRAP_DIR="${BOOTSTRAP_DIR}"
+  exec bash "${BOOTSTRAP_DIR}/scripts/install.sh" "${ORIGINAL_ARGS[@]}"
+fi
+
+# Remove the temporary source checkout once the install finishes.
+if [[ -n "${ARVEDEPLOY_BOOTSTRAP_DIR:-}" ]]; then
+  trap 'rm -rf "${ARVEDEPLOY_BOOTSTRAP_DIR}"' EXIT
+fi
+
+port_in_use() {
+  local port="$1"
+  command -v ss >/dev/null 2>&1 || return 1
+  ss -ltnH 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${port}$"
+}
+
+# Reject values that cannot be represented safely in a systemd EnvironmentFile.
+safe_env_value() {
+  [[ "$1" != *$'\n'* && "$1" != *"'"* ]]
+}
+
+validate_admin_credentials() {
+  if [[ -n "${ADMIN_EMAIL}" ]]; then
+    if [[ "${ADMIN_EMAIL}" != *"@"* ]] || ! safe_env_value "${ADMIN_EMAIL}"; then
+      echo "Error: --admin-email must be a valid email without quotes or newlines" >&2
+      exit 1
+    fi
+  fi
+  if [[ -n "${ADMIN_PASSWORD}" ]]; then
+    if [[ ${#ADMIN_PASSWORD} -lt 12 ]]; then
+      echo "Error: --admin-password must be at least 12 characters" >&2
+      exit 1
+    fi
+    if ! safe_env_value "${ADMIN_PASSWORD}"; then
+      echo "Error: --admin-password must not contain single quotes or newlines" >&2
+      exit 1
+    fi
+  fi
+  if [[ -n "${ACME_EMAIL}" ]]; then
+    if [[ "${ACME_EMAIL}" != *"@"* ]] || ! safe_env_value "${ACME_EMAIL}"; then
+      echo "Error: --acme-email must be a valid email without quotes or newlines" >&2
+      exit 1
+    fi
+  fi
+}
+
+validate_domain() {
+  [[ -z "${DOMAIN}" ]] && return 0
+  if [[ ${#DOMAIN} -gt 253 ]]; then
+    echo "Error: --domain is too long" >&2
+    exit 1
+  fi
+  if ! [[ "${DOMAIN}" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$ ]]; then
+    echo "Error: --domain must be a valid hostname" >&2
+    exit 1
+  fi
+  if ! safe_env_value "${DOMAIN}"; then
+    echo "Error: --domain must not contain quotes or newlines" >&2
+    exit 1
+  fi
+}
+
+validate_admin_credentials
+validate_domain
+
+print_dry_run() {
+  local os_name="unknown" listening="" nginx_state="" pg_state=""
+  if [[ -r /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    os_name="$(. /etc/os-release; echo "${PRETTY_NAME:-${ID:-unknown}}")"
+  fi
+  echo "ARVEDEPLOY installer dry-run - no changes will be made"
+  echo "  source:            ${REPO_ROOT} (ref: ${REPO_REF})"
+  echo "  os:                ${os_name}"
+  echo "  arch:              $(uname -m)"
+  echo "  disk free (/):     $(( $(df -Pk / | awk 'NR==2 {print $4}') / 1024 )) MiB"
+  echo "  existing env file: $([[ -f /etc/arvedeploy/arvedeploy.env ]] && echo yes || echo no)"
+  nginx_state="$(systemctl is-active nginx 2>/dev/null || true)"
+  pg_state="$(systemctl is-active postgresql 2>/dev/null || true)"
+  echo "  nginx installed:   $(command -v nginx >/dev/null 2>&1 && echo yes || echo no)"
+  echo "  nginx active:      ${nginx_state:-no}"
+  echo "  postgres installed: $(command -v psql >/dev/null 2>&1 && echo yes || echo no)"
+  echo "  postgres active:   ${pg_state:-no}"
+  echo "  arvedeploy units:  $(systemctl list-unit-files 'arvedeploy-*.service' --no-legend 2>/dev/null | awk '{print $1}' | paste -sd, -)"
+  for p in 80 443 8080; do
+    if port_in_use "$p"; then listening="${listening} ${p}"; fi
+  done
+  echo "  ports in use:      ${listening:- none}"
+  echo "  nginx site:        /etc/nginx/sites-available/arvedeploy.conf$([[ -f /etc/nginx/sites-available/arvedeploy.conf ]] && echo ' (will be backed up)' || echo ' (new)')"
+  echo "  planned changes:   users, packages, /opt/arvedeploy, /etc/arvedeploy, database, units, nginx site"
+  if [[ "${SKIP_TOOLCHAIN}" == "true" ]]; then
+    echo "  toolchain:         skip download (use existing Go/Node or artifact-only deploy)"
+  else
+    echo "  toolchain:         ensure Go ${GO_VERSION_PIN:-1.22.12} and Node.js ${NODE_VERSION_PIN:-20.18.1} (system or pinned download)"
+  fi
+  exit 0
+}
+
+if [[ "${DRY_RUN}" == "true" ]]; then
+  print_dry_run
+fi
+
+if [[ "${EUID}" -ne 0 ]]; then
+  echo "Error: installer must be run as root (sudo)." >&2
+  exit 1
+fi
+
+case "${ACCESS_MODE}" in
+  both|domain|ip) ;;
+  *) echo "Error: --access must be both, domain, or ip" >&2; exit 1 ;;
+esac
+
+case "${SSL_MODE}" in
+  auto|manual|off) ;;
+  *) echo "Error: --ssl must be auto, manual, or off" >&2; exit 1 ;;
+esac
+
+mkdir -p /run /var/log
+exec 9>"${LOCK_FILE}"
+if ! flock -n 9; then
+  echo "Error: another installer instance is already running (${LOCK_FILE})." >&2
+  exit 1
+fi
+
+touch "${LOG_FILE}"
+chmod 0600 "${LOG_FILE}"
+log() { printf '[%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" | tee -a "${LOG_FILE}"; }
+# Operator-facing notices that must never be written to the installer log.
+notice() { printf '%s\n' "$*" >&2; }
+
+case "${PANEL_PORT_OPT}" in
+  ""|random|classic) ;;
+  *[!0-9]*) echo "Error: --panel-port must be a port number, random, or classic" >&2; exit 1 ;;
+  *) if (( PANEL_PORT_OPT < 1024 || PANEL_PORT_OPT > 65535 || PANEL_PORT_OPT == 8080 )) \
+       || (( PANEL_PORT_OPT >= 30000 && PANEL_PORT_OPT <= 39999 )); then
+       echo "Error: --panel-port must be 1024-65535, not 8080 or 30000-39999 (app ports)" >&2; exit 1
+     fi ;;
+esac
+# Decided before the environment file exists: a new install gets the private
+# panel port by default, an upgrade keeps how it was reached.
+FRESH_INSTALL=false
+[[ -f /etc/arvedeploy/arvedeploy.env ]] || FRESH_INSTALL=true
+
+log "Starting ARVEDEPLOY installer v${RELEASE_VERSION} (access=${ACCESS_MODE}, ssl=${SSL_MODE})"
+
+# 1. OS & Resource Checks
+ARCH="$(uname -m)"
+if [[ "${ARCH}" != "x86_64" && "${ARCH}" != "aarch64" ]]; then
+  log "Unsupported architecture: ${ARCH}"
+  exit 1
+fi
+
+if [[ -r /etc/os-release ]]; then
+  # shellcheck disable=SC1091
+  source /etc/os-release
+  if [[ "${ID:-}" != "ubuntu" ]]; then
+    log "Warning: tested primarily on Ubuntu Server LTS (detected ${ID:-unknown})"
+  fi
+fi
+
+AVAIL_KB=$(df -Pk / | awk 'NR==2 {print $4}')
+if [[ "${AVAIL_KB}" -lt 4194304 ]]; then
+  log "Error: less than 4 GiB free disk space on /"
+  exit 1
+fi
+
+# Refuse to clobber an unrelated service on the API port. Upgrades are fine
+# because our own API unit already owns the port.
+if port_in_use 8080 && ! systemctl is-active --quiet arvedeploy-api; then
+  log "Error: port 8080 is already in use by another service; set ARVEDEPLOY_LISTEN_ADDR after install or free the port."
+  exit 1
+fi
+
+# 2. System user & directories (least privilege)
+if ! id -u arvedeploy >/dev/null 2>&1; then
+  useradd --system --no-create-home --shell /usr/sbin/nologin arvedeploy
+fi
+if ! getent group arvedeploy-apps >/dev/null 2>&1; then
+  groupadd --system arvedeploy-apps
+fi
+if ! id -u arvedeploy-apps >/dev/null 2>&1; then
+  useradd --system --no-create-home --shell /usr/sbin/nologin \
+    --gid arvedeploy-apps arvedeploy-apps
+fi
+
+install -d -m 0755 /opt/arvedeploy /opt/arvedeploy/dashboard /var/www/certbot
+install -d -m 0750 -o root -g arvedeploy /etc/arvedeploy
+# Releases are traversable but not listable by unprivileged identities: nginx
+# (static) and each app's per-project group reach only their own directory.
+install -d -m 0711 -o arvedeploy -g arvedeploy /var/lib/arvedeploy /var/lib/arvedeploy/releases
+install -d -m 0750 -o arvedeploy -g arvedeploy /var/lib/arvedeploy/projects /var/log/arvedeploy /run/arvedeploy
+# Source builds run as arvedeploy-apps but are created and packaged by the
+# worker user, so the directory is group-writable and setgid.
+install -d -m 2770 -o arvedeploy -g arvedeploy-apps /var/lib/arvedeploy/builds
+# Per-app cache directories live here (created by arvedeploy-runtime).
+install -d -m 0711 -o root -g root /var/cache/arvedeploy
+
+# 3. Backup existing config before upgrade
+if [[ -f /etc/arvedeploy/arvedeploy.env ]]; then
+  cp -a /etc/arvedeploy/arvedeploy.env "/etc/arvedeploy/arvedeploy.env.bak.$(date +%Y%m%d%H%M%S)"
+fi
+
+# 4. Install dependencies (Nginx, PostgreSQL, Certbot if auto SSL)
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq nginx postgresql postgresql-contrib openssl sudo ca-certificates make curl git xz-utils nftables acl
+if [[ "${SSL_MODE}" == "auto" ]]; then
+  apt-get install -y -qq certbot python3-certbot-nginx
+fi
+# apt only starts services on first install. A PostgreSQL or Nginx that was
+# installed earlier and later stopped stays down, so start both explicitly.
+systemctl enable --now postgresql nginx
+for _ in $(seq 1 30); do
+  su - postgres -c "pg_isready -q" 2>/dev/null && break
+  sleep 1
+done
+su - postgres -c "pg_isready -q" || { log "Error: PostgreSQL did not become ready"; exit 1; }
+
+# ARVEDEPLOY-owned nginx include directory. The unprivileged worker may write
+# only here; the rest of /etc/nginx and all Let's Encrypt paths stay read-only.
+# This limits the blast radius of a compromised worker to its own vhosts.
+NGINX_APP_DIR="/etc/nginx/arvedeploy.d"
+NGINX_INCLUDE="/etc/nginx/conf.d/arvedeploy-sites.conf"
+install -d -m 0755 /etc/nginx/conf.d
+install -d -m 0750 -o arvedeploy -g arvedeploy "${NGINX_APP_DIR}"
+if ! grep -qF "include ${NGINX_APP_DIR}/*.conf;" "${NGINX_INCLUDE}" 2>/dev/null; then
+  if [[ -f "${NGINX_INCLUDE}" ]]; then
+    cp -a "${NGINX_INCLUDE}" "${NGINX_INCLUDE}.bak.$(date +%Y%m%d%H%M%S)"
+  fi
+  cat >> "${NGINX_INCLUDE}" <<EOF
+# Managed by ARVEDEPLOY. Loads ARVEDEPLOY-owned application vhosts only.
+include ${NGINX_APP_DIR}/*.conf;
+EOF
+fi
+chmod 0644 "${NGINX_INCLUDE}"
+
+# Migrate application vhosts written by older releases from the shared
+# sites-enabled directory. Only regular ARVEDEPLOY files (project IDs are
+# proj_<hex>) are moved; unrelated sites and symlinks are never touched.
+shopt -s nullglob
+for old_site in /etc/nginx/sites-enabled/proj_[0-9a-f]*.conf; do
+  if [[ -L "${old_site}" ]]; then
+    log "Warning: ${old_site} is a symlink; move it to ${NGINX_APP_DIR} manually"
+    continue
+  fi
+  target="${NGINX_APP_DIR}/$(basename "${old_site}")"
+  if [[ -e "${target}" ]]; then
+    log "Warning: ${target} already exists; leaving ${old_site} in place"
+    continue
+  fi
+  mv "${old_site}" "${target}"
+done
+shopt -u nullglob
+
+# Allow the unprivileged services to validate and reload nginx and to run the
+# constrained certbot wrapper without a shell.
+NGINX_BIN="$(command -v nginx || true)"
+SYSTEMCTL_BIN="$(command -v systemctl || true)"
+install -m 0755 "${REPO_ROOT}/scripts/arvedeploy-certbot" /usr/local/sbin/arvedeploy-certbot
+install -m 0755 "${REPO_ROOT}/scripts/arvedeploy-runtime" /usr/local/sbin/arvedeploy-runtime
+install -m 0755 "${REPO_ROOT}/scripts/arvedeploy-build" /usr/local/sbin/arvedeploy-build
+install -m 0755 "${REPO_ROOT}/scripts/arvedeploy-toolchain" /usr/local/sbin/arvedeploy-toolchain
+install -m 0755 "${REPO_ROOT}/scripts/arvedeploy-db" /usr/local/sbin/arvedeploy-db
+CERTBOT_WRAPPER="/usr/local/sbin/arvedeploy-certbot"
+RUNTIME_HELPER="/usr/local/sbin/arvedeploy-runtime"
+BUILD_HELPER="/usr/local/sbin/arvedeploy-build"
+TOOLCHAIN_HELPER="/usr/local/sbin/arvedeploy-toolchain"
+DB_HELPER="/usr/local/sbin/arvedeploy-db"
+if [[ -n "${NGINX_BIN}" && -n "${SYSTEMCTL_BIN}" ]]; then
+  cat > /etc/sudoers.d/arvedeploy-nginx <<EOF
+arvedeploy ALL=(root) NOPASSWD: ${NGINX_BIN} -t, ${SYSTEMCTL_BIN} reload nginx, ${CERTBOT_WRAPPER} *, ${RUNTIME_HELPER} start *, ${RUNTIME_HELPER} stop *, ${RUNTIME_HELPER} active *, ${BUILD_HELPER} resolve *, ${BUILD_HELPER} checkout *, ${BUILD_HELPER} run *, ${BUILD_HELPER} cleanup *, ${TOOLCHAIN_HELPER} status, ${TOOLCHAIN_HELPER} ensure *, ${TOOLCHAIN_HELPER} install *, ${DB_HELPER} create *
+EOF
+  chmod 0440 /etc/sudoers.d/arvedeploy-nginx
+  if command -v visudo >/dev/null 2>&1; then
+    visudo -cf /etc/sudoers.d/arvedeploy-nginx >/dev/null
+  fi
+fi
+
+# Reload nginx after every successful certificate renewal.
+install -d -m 0755 /etc/letsencrypt/renewal-hooks/deploy
+cat > /etc/letsencrypt/renewal-hooks/deploy/arvedeploy-nginx-reload.sh <<'EOF'
+#!/bin/sh
+set -eu
+/usr/bin/systemctl reload nginx || true
+EOF
+chmod 0755 /etc/letsencrypt/renewal-hooks/deploy/arvedeploy-nginx-reload.sh
+
+# 5. Configure PostgreSQL & apply migrations idempotently
+# Reuse the existing database password when the env file is still present so
+# upgrades never rotate the credential behind the application's back.
+DB_PASS=""
+if [[ -f /etc/arvedeploy/arvedeploy.env ]]; then
+  DB_PASS="$(sed -n 's#^ARVEDEPLOY_DB_DSN=postgres://arvedeploy:\([^@]*\)@.*#\1#p' /etc/arvedeploy/arvedeploy.env | head -n1)"
+fi
+if [[ -z "${DB_PASS}" ]]; then
+  DB_PASS="$(openssl rand -hex 24)"
+fi
+# The password is interpolated into a PostgreSQL shell command and a URL. Reject
+# characters that would let it break out of either context.
+if [[ "${DB_PASS}" =~ [\'\"\\\$\`[:space:]] ]]; then
+  echo "Error: database password contains characters that cannot be used safely" >&2
+  exit 1
+fi
+if ! su - postgres -c "psql -tAc \"SELECT 1 FROM pg_roles WHERE rolname='arvedeploy'\"" | grep -q 1; then
+  su - postgres -c "psql -c \"CREATE USER arvedeploy WITH PASSWORD '${DB_PASS}';\"" >/dev/null
+elif [[ ! -f /etc/arvedeploy/arvedeploy.env ]]; then
+  # Role exists but its password is unknown (env file was removed): rotate it.
+  su - postgres -c "psql -c \"ALTER USER arvedeploy WITH PASSWORD '${DB_PASS}';\"" >/dev/null
+fi
+if ! su - postgres -c "psql -tAc \"SELECT 1 FROM pg_database WHERE datname='arvedeploy'\"" | grep -q 1; then
+  su - postgres -c "psql -c \"CREATE DATABASE arvedeploy OWNER arvedeploy;\"" >/dev/null
+fi
+# Objects created by migrations must belong to the arvedeploy role the API
+# connects as. Earlier installers ran them as postgres, which left every table
+# owned by postgres and the API failing with "permission denied"; hand any such
+# objects to arvedeploy first so later migrations can alter them.
+su - postgres -c "psql -v ON_ERROR_STOP=1 -q -d arvedeploy" >/dev/null <<'SQL'
+DO $$
+DECLARE r record;
+BEGIN
+  -- Tables first: ALTER TABLE also moves the sequences they own.
+  FOR r IN SELECT c.relname, c.relkind FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v')
+             AND pg_get_userbyid(c.relowner) <> 'arvedeploy'
+  LOOP
+    IF r.relkind = 'v' THEN
+      EXECUTE format('ALTER VIEW public.%I OWNER TO arvedeploy', r.relname);
+    ELSE
+      EXECUTE format('ALTER TABLE public.%I OWNER TO arvedeploy', r.relname);
+    END IF;
+  END LOOP;
+  -- Then standalone sequences that are still not owned by arvedeploy.
+  FOR r IN SELECT c.relname FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE n.nspname = 'public' AND c.relkind = 'S'
+             AND pg_get_userbyid(c.relowner) <> 'arvedeploy'
+  LOOP
+    EXECUTE format('ALTER SEQUENCE public.%I OWNER TO arvedeploy', r.relname);
+  END LOOP;
+END $$;
+SQL
+for migration in "${REPO_ROOT}"/migrations/*.sql; do
+  [[ -e "${migration}" ]] || continue
+  # Feed the file through stdin (/root is not readable by the postgres user)
+  # and create everything as the arvedeploy role.
+  { echo "SET ROLE arvedeploy;"; cat "${migration}"; } | \
+    su - postgres -c "psql -v ON_ERROR_STOP=1 -q -d arvedeploy" >/dev/null
+done
+
+# 6. Environment file (mode 0640 root:arvedeploy, never log secrets)
+if [[ ! -f /etc/arvedeploy/arvedeploy.env ]]; then
+  if [[ -z "${ADMIN_EMAIL}" && "${NON_INTERACTIVE}" == "true" ]]; then
+    echo "Error: --admin-email is required on first install with --non-interactive" >&2
+    echo "       (production fails closed until the first owner account exists)" >&2
+    exit 1
+  fi
+  if [[ -z "${ADMIN_EMAIL}" && -r /dev/tty ]]; then
+    read -r -p "Dashboard owner email: " ADMIN_EMAIL < /dev/tty || true
+    ADMIN_EMAIL="${ADMIN_EMAIL// /}"
+    validate_admin_credentials
+  fi
+  if [[ -z "${ADMIN_EMAIL}" ]]; then
+    echo "Error: --admin-email is required on first install" >&2
+    exit 1
+  fi
+  if [[ -z "${ADMIN_PASSWORD}" ]]; then
+    ADMIN_PASSWORD="$(openssl rand -hex 24)"
+    GENERATED_ADMIN_PASSWORD=true
+  fi
+
+  MASTER_KEY="$(openssl rand -hex 32)"
+  WEBHOOK_SEC="$(openssl rand -hex 32)"
+  ACME_EMAIL_LINE=""
+  if [[ -n "${ACME_EMAIL}" ]]; then
+    ACME_EMAIL_LINE="ARVEDEPLOY_ACME_EMAIL='${ACME_EMAIL}'"
+  fi
+  cat > /etc/arvedeploy/arvedeploy.env <<EOF
+ARVEDEPLOY_ENV=production
+ARVEDEPLOY_LISTEN_ADDR=127.0.0.1:8080
+ARVEDEPLOY_DB_DSN=postgres://arvedeploy:${DB_PASS}@127.0.0.1:5432/arvedeploy?sslmode=disable
+ARVEDEPLOY_MASTER_KEY=${MASTER_KEY}
+ARVEDEPLOY_WEBHOOK_SECRET=${WEBHOOK_SEC}
+ARVEDEPLOY_ACCESS_MODE=${ACCESS_MODE}
+ARVEDEPLOY_SSL_MODE=${SSL_MODE}
+ARVEDEPLOY_NGINX_SITES_DIR=/etc/nginx/arvedeploy.d
+ARVEDEPLOY_NGINX_USE_SUDO=1
+ARVEDEPLOY_CANONICAL_DOMAIN='${DOMAIN}'
+ARVEDEPLOY_TRUSTED_PROXIES=127.0.0.1
+ARVEDEPLOY_BUILD_CONCURRENCY=0
+ARVEDEPLOY_APPLY_CONCURRENCY=1
+ARVEDEPLOY_CERTBOT_BIN=/usr/local/sbin/arvedeploy-certbot
+ARVEDEPLOY_CERT_ROOT=/etc/letsencrypt/live
+ARVEDEPLOY_CERTBOT_WEBROOT=/var/www/certbot
+ARVEDEPLOY_RUNTIME_MODE=systemd
+ARVEDEPLOY_RUNTIME_BIN=/usr/local/sbin/arvedeploy-runtime
+ARVEDEPLOY_RUNTIME_USE_SUDO=1
+ARVEDEPLOY_BUILDS_DIR=/var/lib/arvedeploy/builds
+ARVEDEPLOY_BUILD_ENABLED=1
+ARVEDEPLOY_BUILD_HELPER_BIN=/usr/local/sbin/arvedeploy-build
+ARVEDEPLOY_BUILD_USE_SUDO=1
+${ACME_EMAIL_LINE}
+ARVEDEPLOY_BOOTSTRAP_ADMIN_EMAIL='${ADMIN_EMAIL}'
+ARVEDEPLOY_BOOTSTRAP_ADMIN_PASSWORD='${ADMIN_PASSWORD}'
+ARVEDEPLOY_DRAIN_TIMEOUT=10s
+ARVEDEPLOY_MAX_QUEUED_JOBS=20
+ARVEDEPLOY_MAX_QUEUED_PER_PROJECT=3
+# --- GitHub (optional, see docs/GITHUB_APP.md) ---
+# ARVEDEPLOY_PUBLIC_URL=https://${DOMAIN}
+# ARVEDEPLOY_GITHUB_APP_ID=
+# ARVEDEPLOY_GITHUB_APP_SLUG=
+# ARVEDEPLOY_GITHUB_APP_PRIVATE_KEY_FILE=/etc/arvedeploy/github-app.pem
+# ARVEDEPLOY_GITHUB_CLIENT_ID=
+# ARVEDEPLOY_GITHUB_CLIENT_SECRET=
+# ARVEDEPLOY_GITHUB_ALLOWED_LOGINS=your-github-username
+# --- Automatic <project>.<apps domain> URLs (needs wildcard DNS) ---
+# ARVEDEPLOY_APPS_DOMAIN=apps.example.com
+EOF
+  chown root:arvedeploy /etc/arvedeploy/arvedeploy.env
+  chmod 0640 /etc/arvedeploy/arvedeploy.env
+
+  notice ""
+  notice "First owner account: ${ADMIN_EMAIL}"
+  if [[ "${GENERATED_ADMIN_PASSWORD}" == "true" ]]; then
+    notice "Generated password (shown once, not written to the installer log): ${ADMIN_PASSWORD}"
+  fi
+  notice "Store these credentials now; change the password after first login."
+  notice ""
+else
+  if ! grep -q '^ARVEDEPLOY_BOOTSTRAP_ADMIN_EMAIL=' /etc/arvedeploy/arvedeploy.env; then
+    log "Warning: existing env file has no bootstrap admin; production startup fails closed until a user exists or bootstrap vars are added"
+  fi
+  if ! grep -q '^ARVEDEPLOY_NGINX_USE_SUDO=' /etc/arvedeploy/arvedeploy.env; then
+    echo 'ARVEDEPLOY_NGINX_USE_SUDO=1' >> /etc/arvedeploy/arvedeploy.env
+  fi
+  # Point upgraded installs at the dedicated include directory. Only this
+  # ARVEDEPLOY-owned key is rewritten; the rest of the env file is preserved.
+  if grep -q '^ARVEDEPLOY_NGINX_SITES_DIR=' /etc/arvedeploy/arvedeploy.env; then
+    sed -i 's|^ARVEDEPLOY_NGINX_SITES_DIR=.*|ARVEDEPLOY_NGINX_SITES_DIR=/etc/nginx/arvedeploy.d|' /etc/arvedeploy/arvedeploy.env
+  else
+    echo 'ARVEDEPLOY_NGINX_SITES_DIR=/etc/nginx/arvedeploy.d' >> /etc/arvedeploy/arvedeploy.env
+  fi
+  if ! grep -q '^ARVEDEPLOY_CERTBOT_BIN=' /etc/arvedeploy/arvedeploy.env; then
+    echo 'ARVEDEPLOY_CERTBOT_BIN=/usr/local/sbin/arvedeploy-certbot' >> /etc/arvedeploy/arvedeploy.env
+  fi
+  if ! grep -q '^ARVEDEPLOY_CERT_ROOT=' /etc/arvedeploy/arvedeploy.env; then
+    echo 'ARVEDEPLOY_CERT_ROOT=/etc/letsencrypt/live' >> /etc/arvedeploy/arvedeploy.env
+  fi
+  if ! grep -q '^ARVEDEPLOY_CERTBOT_WEBROOT=' /etc/arvedeploy/arvedeploy.env; then
+    echo 'ARVEDEPLOY_CERTBOT_WEBROOT=/var/www/certbot' >> /etc/arvedeploy/arvedeploy.env
+  fi
+  if ! grep -q '^ARVEDEPLOY_RUNTIME_MODE=' /etc/arvedeploy/arvedeploy.env; then
+    echo 'ARVEDEPLOY_RUNTIME_MODE=systemd' >> /etc/arvedeploy/arvedeploy.env
+  fi
+  if ! grep -q '^ARVEDEPLOY_RUNTIME_BIN=' /etc/arvedeploy/arvedeploy.env; then
+    echo 'ARVEDEPLOY_RUNTIME_BIN=/usr/local/sbin/arvedeploy-runtime' >> /etc/arvedeploy/arvedeploy.env
+  fi
+  if ! grep -q '^ARVEDEPLOY_RUNTIME_USE_SUDO=' /etc/arvedeploy/arvedeploy.env; then
+    echo 'ARVEDEPLOY_RUNTIME_USE_SUDO=1' >> /etc/arvedeploy/arvedeploy.env
+  fi
+  if ! grep -q '^ARVEDEPLOY_BUILDS_DIR=' /etc/arvedeploy/arvedeploy.env; then
+    echo 'ARVEDEPLOY_BUILDS_DIR=/var/lib/arvedeploy/builds' >> /etc/arvedeploy/arvedeploy.env
+  fi
+  if ! grep -q '^ARVEDEPLOY_BUILD_ENABLED=' /etc/arvedeploy/arvedeploy.env; then
+    echo 'ARVEDEPLOY_BUILD_ENABLED=1' >> /etc/arvedeploy/arvedeploy.env
+  fi
+  if ! grep -q '^ARVEDEPLOY_BUILD_HELPER_BIN=' /etc/arvedeploy/arvedeploy.env; then
+    echo 'ARVEDEPLOY_BUILD_HELPER_BIN=/usr/local/sbin/arvedeploy-build' >> /etc/arvedeploy/arvedeploy.env
+  fi
+  if ! grep -q '^ARVEDEPLOY_BUILD_USE_SUDO=' /etc/arvedeploy/arvedeploy.env; then
+    echo 'ARVEDEPLOY_BUILD_USE_SUDO=1' >> /etc/arvedeploy/arvedeploy.env
+  fi
+  if [[ -n "${ACME_EMAIL}" ]] && ! grep -q '^ARVEDEPLOY_ACME_EMAIL=' /etc/arvedeploy/arvedeploy.env; then
+    echo "ARVEDEPLOY_ACME_EMAIL='${ACME_EMAIL}'" >> /etc/arvedeploy/arvedeploy.env
+  fi
+fi
+
+# 7. Build (when needed) and install binaries, dashboard assets, systemd units & Nginx site
+
+# Download and verify a pinned toolchain into /opt/arvedeploy-toolchain so the
+# installer works on minimal Ubuntu hosts without touching the system-wide Go or
+# Node.js that other applications may depend on.
+TOOLCHAIN_DIR="/opt/arvedeploy-toolchain"
+GO_VERSION_PIN="1.22.12"
+NODE_VERSION_PIN="20.18.1"
+
+download_checked() {
+  local url="$1" dest="$2" sha="$3"
+  curl -fsSL "${url}" -o "${dest}"
+  printf '%s  %s\n' "${sha}" "${dest}" | sha256sum -c - >/dev/null
+}
+
+# The build helper searches a fixed PATH. Only accept a toolchain in a
+# location that PATH actually contains; otherwise install the pinned one.
+# Activating a toolchain also prepends its directory to PATH so the installer's
+# own backend/dashboard builds use the same binary the helper will use.
+go_binary_ok() {
+  local candidate v
+  for candidate in "${TOOLCHAIN_DIR}/go/bin/go" /usr/local/go/bin/go \
+    /usr/local/bin/go /usr/bin/go /bin/go; do
+    [[ -x "${candidate}" ]] || continue
+    v="$("${candidate}" env GOVERSION 2>/dev/null | sed 's/^go//')"
+    if [[ -n "${v}" ]] && printf '%s\n%s\n' "1.22" "${v}" | sort -V -C; then
+      export PATH="$(dirname "${candidate}"):${PATH}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+ensure_go() {
+  go_binary_ok && return 0
+  local goarch sha
+  case "${ARCH}" in
+    x86_64)
+      goarch="amd64"
+      sha="4fa4f869b0f7fc6bb1eb2660e74657fbf04cdd290b5aef905585c86051b34d43"
+      ;;
+    aarch64)
+      goarch="arm64"
+      sha="fd017e647ec28525e86ae8203236e0653242722a7436929b1f775744e26278e7"
+      ;;
+  esac
+  log "Installing Go ${GO_VERSION_PIN} into ${TOOLCHAIN_DIR} (downloaded, checksum verified)"
+  install -d -m 0755 "${TOOLCHAIN_DIR}"
+  local archive
+  archive="$(mktemp /tmp/go-toolchain.XXXXXX.tar.gz)"
+  if ! download_checked "https://dl.google.com/go/go${GO_VERSION_PIN}.linux-${goarch}.tar.gz" "${archive}" "${sha}"; then
+    rm -f "${archive}"
+    log "Error: could not download or verify Go ${GO_VERSION_PIN}. Install Go 1.22+ manually and retry."
+    exit 1
+  fi
+  rm -rf "${TOOLCHAIN_DIR}/go"
+  tar -C "${TOOLCHAIN_DIR}" -xzf "${archive}"
+  rm -f "${archive}"
+  export PATH="${TOOLCHAIN_DIR}/go/bin:${PATH}"
+}
+
+node_binary_ok() {
+  local candidate dir major
+  for candidate in "${TOOLCHAIN_DIR}/node/bin/node" /usr/local/bin/node \
+    /usr/bin/node /bin/node; do
+    [[ -x "${candidate}" ]] || continue
+    dir="${candidate%/*}"
+    [[ -x "${dir}/npm" ]] || continue
+    major="$("${candidate}" -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
+    if [[ "${major}" -ge 18 ]]; then
+      export PATH="${dir}:${PATH}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+ensure_node() {
+  node_binary_ok && return 0
+  local nodearch sha
+  case "${ARCH}" in
+    x86_64)
+      nodearch="x64"
+      sha="c6fa75c841cbffac851678a472f2a5bd612fff8308ef39236190e1f8dbb0e567"
+      ;;
+    aarch64)
+      nodearch="arm64"
+      sha="44d1ffc5905c005ace4515ca6f8c090c4c7cfce3a9a67df0dba35c727590b8f6"
+      ;;
+  esac
+  log "Installing Node.js ${NODE_VERSION_PIN} into ${TOOLCHAIN_DIR} (downloaded, checksum verified)"
+  install -d -m 0755 "${TOOLCHAIN_DIR}/node"
+  local archive
+  archive="$(mktemp /tmp/node-toolchain.XXXXXX.tar.xz)"
+  if ! download_checked "https://nodejs.org/dist/v${NODE_VERSION_PIN}/node-v${NODE_VERSION_PIN}-linux-${nodearch}.tar.xz" "${archive}" "${sha}"; then
+    rm -f "${archive}"
+    log "Error: could not download or verify Node.js ${NODE_VERSION_PIN}. Install Node 18+ manually and retry."
+    exit 1
+  fi
+  rm -rf "${TOOLCHAIN_DIR}/node"
+  install -d -m 0755 "${TOOLCHAIN_DIR}/node"
+  tar -C "${TOOLCHAIN_DIR}/node" --strip-components=1 -xJf "${archive}"
+  rm -f "${archive}"
+  export PATH="${TOOLCHAIN_DIR}/node/bin:${PATH}"
+}
+
+# Source deployments compile repository code on the host, so the build helper
+# needs Go and Node.js even when the installer itself does not compile anything.
+# --skip-toolchain is for offline hosts or artifact-only deployments.
+if [[ "${SKIP_TOOLCHAIN}" == "true" ]]; then
+  if ! go_binary_ok; then
+    log "Skipping Go toolchain (--skip-toolchain): source builds will fail until Go 1.22+ is installed."
+  fi
+  if ! node_binary_ok; then
+    log "Skipping Node.js toolchain (--skip-toolchain): source builds will fail until Node 18+ is installed."
+  fi
+else
+  ensure_go
+  ensure_node
+fi
+if [[ ! -x "${REPO_ROOT}/bin/arvedeploy-api" || ! -x "${REPO_ROOT}/bin/arvedeploy-worker" ]]; then
+  if ! go_binary_ok; then
+    log "Error: backend binaries are missing and Go 1.22+ is not available. Install Go or omit --skip-toolchain."
+    exit 1
+  fi
+  log "Building backend binaries from source"
+  ( cd "${REPO_ROOT}" && make build APP_VERSION="${RELEASE_VERSION}" )
+fi
+if [[ ! -d "${REPO_ROOT}/dashboard/dist" ]]; then
+  if ! node_binary_ok; then
+    log "Error: dashboard assets are missing and Node.js 18+ is not available. Install Node.js or omit --skip-toolchain."
+    exit 1
+  fi
+  log "Building dashboard from source"
+  ( cd "${REPO_ROOT}/dashboard" && npm ci && npm run build )
+fi
+if [[ ! -x "${REPO_ROOT}/bin/arvedeploy-api" || ! -x "${REPO_ROOT}/bin/arvedeploy-worker" ]]; then
+  log "Error: backend binaries are missing after the build step"
+  exit 1
+fi
+install -m 0755 "${REPO_ROOT}/bin/arvedeploy-api" /opt/arvedeploy/arvedeploy-api
+install -m 0755 "${REPO_ROOT}/bin/arvedeploy-worker" /opt/arvedeploy/arvedeploy-worker
+if [[ ! -d "${REPO_ROOT}/dashboard/dist" ]]; then
+  log "Error: dashboard build output is missing"
+  exit 1
+fi
+rm -rf /opt/arvedeploy/dashboard
+install -d -m 0755 /opt/arvedeploy/dashboard
+cp -r "${REPO_ROOT}/dashboard/dist/." /opt/arvedeploy/dashboard/
+
+# Refuse to overwrite another application's virtual host for the same domain.
+# Only our own arvedeploy.conf may already claim it.
+if [[ -n "${DOMAIN}" ]]; then
+  DOMAIN_RE="${DOMAIN//./\\.}"
+  CONFLICT_SITE="$(grep -RlsE "server_name[^;]*[[:space:]]${DOMAIN_RE}([[:space:];]|\$)" \
+    /etc/nginx/sites-enabled "${NGINX_APP_DIR}" 2>/dev/null | grep -v '/arvedeploy\.conf$' | head -n1 || true)"
+  if [[ -n "${CONFLICT_SITE}" ]]; then
+    log "Error: domain ${DOMAIN} is already configured in ${CONFLICT_SITE}. Choose another domain or move that site first."
+    exit 1
+  fi
+fi
+
+# Back up only files owned by ARVEDEPLOY before replacing them.
+if [[ -f /etc/nginx/sites-available/arvedeploy.conf ]]; then
+  cp -a /etc/nginx/sites-available/arvedeploy.conf \
+    "/etc/nginx/sites-available/arvedeploy.conf.bak.$(date +%Y%m%d%H%M%S)"
+fi
+
+cp "${REPO_ROOT}/deploy/systemd/arvedeploy-api.service" /etc/systemd/system/arvedeploy-api.service
+cp "${REPO_ROOT}/deploy/systemd/arvedeploy-worker.service" /etc/systemd/system/arvedeploy-worker.service
+cp "${REPO_ROOT}/deploy/systemd/arvedeploy-firewall.service" /etc/systemd/system/arvedeploy-firewall.service
+install -m 0644 -o root -g root "${REPO_ROOT}/deploy/firewall/arvedeploy.nft" /etc/arvedeploy/firewall.nft
+install -m 0755 "${REPO_ROOT}/scripts/arvedeploy-panel" /usr/local/sbin/arvedeploy-panel
+install -d -m 0755 /usr/local/share/arvedeploy
+install -m 0644 "${REPO_ROOT}/deploy/nginx/arvedeploy.conf.tmpl" /usr/local/share/arvedeploy/panel.conf.tmpl
+# Never remove a site someone configured: this server may host unrelated
+# production applications. The one exception is Ubuntu's stock "Welcome to
+# nginx" site, and only while it is byte-for-byte the packaged file: it claims
+# default_server on port 80, which makes nginx refuse ARVEDEPLOY's panel.
+STOCK_DEFAULT_LINK=/etc/nginx/sites-enabled/default
+STOCK_DEFAULT_FILE=/etc/nginx/sites-available/default
+if [[ -L "${STOCK_DEFAULT_LINK}" && "$(readlink -f "${STOCK_DEFAULT_LINK}")" == "${STOCK_DEFAULT_FILE}" ]]; then
+  pkg_md5="$(dpkg-query -W -f='${Conffiles}\n' nginx-common 2>/dev/null | awk -v f="${STOCK_DEFAULT_FILE}" '$1 == f {print $2}')"
+  cur_md5="$(md5sum "${STOCK_DEFAULT_FILE}" | cut -d' ' -f1)"
+  if [[ -n "${pkg_md5}" && "${pkg_md5}" == "${cur_md5}" ]]; then
+    rm -f "${STOCK_DEFAULT_LINK}"
+    log "Disabled Ubuntu's unmodified stock nginx default site (file kept in ${STOCK_DEFAULT_FILE})"
+  fi
+fi
+# Panel site. arvedeploy-panel renders it, keeps another site's default_server
+# on port 80, checks nginx and reloads.
+case "${PANEL_PORT_OPT}" in
+  classic) /usr/local/sbin/arvedeploy-panel disable >/dev/null ;;
+  random) /usr/local/sbin/arvedeploy-panel enable >/dev/null ;;
+  "")
+    if [[ -f /etc/arvedeploy/panel.env ]]; then
+      /usr/local/sbin/arvedeploy-panel apply
+    elif [[ "${FRESH_INSTALL}" == true ]]; then
+      /usr/local/sbin/arvedeploy-panel enable >/dev/null
+    else
+      /usr/local/sbin/arvedeploy-panel disable >/dev/null
+    fi
+    ;;
+  *) /usr/local/sbin/arvedeploy-panel enable "${PANEL_PORT_OPT}" >/dev/null ;;
+esac
+
+systemctl daemon-reload
+systemctl enable arvedeploy-api arvedeploy-worker
+# App ports must only be reachable through nginx. restart (not start) so an
+# upgrade reloads changed rules.
+if systemctl enable arvedeploy-firewall >/dev/null 2>&1 && systemctl restart arvedeploy-firewall; then
+  log "App port guard active: ports 30000-39999 accept loopback traffic only"
+else
+  log "Warning: could not load the nftables app port guard; apps that bind 0.0.0.0 are reachable directly on ports 30000-39999. Block them in your firewall."
+fi
+
+# 8. Optional TLS via Certbot if domain is provided & SSL_MODE=auto
+EFFECTIVE_ACME_EMAIL="${ACME_EMAIL}"
+if [[ -z "${EFFECTIVE_ACME_EMAIL}" && -f /etc/arvedeploy/arvedeploy.env ]]; then
+  EFFECTIVE_ACME_EMAIL="$(sed -n "s/^ARVEDEPLOY_ACME_EMAIL='\([^']*\)'.*/\1/p" /etc/arvedeploy/arvedeploy.env | head -n1)"
+fi
+if [[ -n "${DOMAIN}" && "${SSL_MODE}" == "auto" ]]; then
+  if [[ -z "${EFFECTIVE_ACME_EMAIL}" ]]; then
+    log "Warning: --acme-email not set; skipping Let's Encrypt issuance. Set ARVEDEPLOY_ACME_EMAIL and run certbot later."
+  else
+    log "Attempting Let's Encrypt issuance for ${DOMAIN} (requires valid DNS A/AAAA and port 80)"
+    # nginx must already serve /.well-known/acme-challenge from /var/www/certbot.
+    nginx -t && systemctl reload nginx
+    certbot certonly --webroot -w /var/www/certbot -d "${DOMAIN}" \
+      --non-interactive --agree-tos -m "${EFFECTIVE_ACME_EMAIL}" --keep-until-expiring || \
+      log "Warning: SSL issuance deferred; continuing in HTTP mode. Configure DNS and re-run certbot."
+    systemctl reload nginx || true
+  fi
+fi
+
+nginx -t
+systemctl reload nginx
+systemctl restart arvedeploy-api arvedeploy-worker
+
+# 9. Post-install validation
+systemctl is-active --quiet arvedeploy-api
+systemctl is-active --quiet arvedeploy-worker
+systemctl is-active --quiet nginx
+
+log "ARVEDEPLOY installation complete. Access mode: ${ACCESS_MODE}. Logs: /var/log/arvedeploy/"
+echo
+/usr/local/sbin/arvedeploy-panel info || true
+echo "Show this again: sudo arvedeploy-panel info"

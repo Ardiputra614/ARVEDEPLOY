@@ -1,0 +1,82 @@
+#!/bin/sh
+# arvedeploy-db: one MariaDB database and user per project.
+#
+# Usage:
+#   arvedeploy-db create <app-key>   create (or reset the password of) the
+#                                    project's database and user; prints JSON
+#                                    credentials on stdout
+#
+# <app-key> is the project's runtime key (see arvedeploy-runtime app_key):
+# lowercase letters, digits and dashes, at most 16 characters. The database
+# and user are both named arv_<key> with dashes turned into underscores, and
+# the user can only reach its own database, from localhost.
+set -eu
+
+fail() {
+  echo "arvedeploy-db: $*" >&2
+  exit 1
+}
+
+validate_key() {
+  case "$1" in
+    ''|-*|*[!a-z0-9-]*) fail "invalid project key" ;;
+  esac
+  [ "${#1}" -le 16 ] || fail "invalid project key"
+}
+
+client() {
+  if command -v mariadb >/dev/null 2>&1; then
+    echo mariadb
+  elif command -v mysql >/dev/null 2>&1; then
+    echo mysql
+  else
+    fail "MariaDB is not installed; install it from the Toolchain tab first"
+  fi
+}
+
+create() {
+  key="$1"
+  name="arv_$(printf '%s' "${key}" | tr '-' '_')"
+  bin="$(client)"
+  mariadb-admin --protocol=socket ping >/dev/null 2>&1 \
+    || mysqladmin --protocol=socket ping >/dev/null 2>&1 \
+    || fail "MariaDB is not running (systemctl start mariadb)"
+  # 32 alphanumeric characters: safe inside SQL quotes and URLs.
+  pw="$(head -c 96 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 32)"
+  [ "${#pw}" -eq 32 ] || fail "could not generate a password"
+  # Root authenticates over the local socket (unix_socket plugin). The SQL,
+  # password included, goes through stdin, never the process arguments.
+  "${bin}" --protocol=socket -u root <<SQL
+CREATE DATABASE IF NOT EXISTS \`${name}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER IF NOT EXISTS '${name}'@'localhost' IDENTIFIED BY '${pw}';
+CREATE USER IF NOT EXISTS '${name}'@'127.0.0.1' IDENTIFIED BY '${pw}';
+ALTER USER '${name}'@'localhost' IDENTIFIED BY '${pw}';
+ALTER USER '${name}'@'127.0.0.1' IDENTIFIED BY '${pw}';
+GRANT ALL PRIVILEGES ON \`${name}\`.* TO '${name}'@'localhost';
+GRANT ALL PRIVILEGES ON \`${name}\`.* TO '${name}'@'127.0.0.1';
+FLUSH PRIVILEGES;
+SQL
+  printf '{"host":"127.0.0.1","port":3306,"database":"%s","username":"%s","password":"%s"}\n' \
+    "${name}" "${name}" "${pw}"
+}
+
+command="${1:-}"
+case "${command}" in
+  create)
+    [ "$#" -eq 2 ] || fail "usage: create <app-key>"
+    validate_key "$2"
+    # The services run with ProtectSystem=strict and PrivateTmp; run in a
+    # transient unit with the host's view, as the other helpers do.
+    if [ "$(id -u)" -eq 0 ] && [ -z "${ARVEDEPLOY_DB_UNIT:-}" ] \
+      && [ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1; then
+      exec systemd-run --quiet --wait --pipe --collect --service-type=oneshot \
+        --unit="arvedeploy-db-$2-$$" --setenv=ARVEDEPLOY_DB_UNIT=1 \
+        -- "$(readlink -f "$0")" create "$2"
+    fi
+    [ "$(id -u)" -eq 0 ] || fail "must run as root"
+    create "$2"
+    ;;
+  *)
+    fail "usage: create <app-key>"
+    ;;
+esac

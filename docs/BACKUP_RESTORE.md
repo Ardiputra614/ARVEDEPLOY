@@ -1,0 +1,167 @@
+# Backup, Restore, dan Recovery
+
+ARVEDEPLOY menyediakan dua script operasional:
+
+- `scripts/backup.sh` — backup terenkripsi metadata PostgreSQL dan konfigurasi.
+- `scripts/restore.sh` — restore metadata dan konfigurasi dari arsip tersebut.
+
+Keduanya harus dijalankan operator dengan akses sudo. Jangan menjalankannya dari
+agen otomatis tanpa persetujuan dan tanpa uji restore.
+
+## Cakupan backup
+
+Backup berisi:
+
+- `metadata.dump` — `pg_dump -Fc` database control plane `arvedeploy`.
+- `etc_arvedeploy/` — seluruh `/etc/arvedeploy`, termasuk environment file dan
+  secret control plane.
+- `active_releases.txt` — daftar symlink `current` release aktif.
+- `apps_state.tar.gz` — state aplikasi di `/var/lib/arvedeploy/apps`: upload
+  WordPress, storage dan SQLite Laravel, `APP_KEY`/salt yang dibuat otomatis.
+  Kepemilikan file disimpan numerik.
+- `mariadb_apps.sql` dan `mariadb_users.sql` — database MariaDB project
+  (`arv_*`) beserta user dan grant-nya, bila MariaDB terpasang. Database lain di
+  server MariaDB tidak ikut.
+
+Backup **tidak** berisi:
+
+- Artifact/release aplikasi di `/var/lib/arvedeploy/releases`.
+- Source build workspace di `/var/lib/arvedeploy/builds`.
+- Database aplikasi di server lain (yang diisi sendiri lewat `DB_*`).
+- Sertifikat di `/etc/letsencrypt` (dikelola Certbot; backup terpisah).
+- Log dan cache.
+
+Konsekuensinya, restore metadata tidak memulihkan kode aplikasi. Release harus
+masih ada di disk atau di-deploy ulang dari Git/artifact.
+
+## 1. Membuat backup
+
+```bash
+sudo ARVEDEPLOY_BACKUP_PASSPHRASE='passphrase-kuat' bash scripts/backup.sh
+```
+
+Perilaku script:
+
+- Membuat `/var/backups/arvedeploy` mode `0700` bila belum ada.
+- Menulis arsip `arvedeploy-backup-<UTC timestamp>.tar.gz.enc` mode `0600`.
+- Mengenkripsi dengan AES-256-CBC + PBKDF2 via `openssl enc`.
+- Menghapus arsip lebih lama dari 7 hari.
+- Menghapus direktori kerja sementara saat selesai.
+
+Passphrase tidak disimpan oleh script. Simpan di password manager dan siapkan
+prosedur pemulihan bila passphrase hilang; tanpa passphrase arsip tidak dapat
+dibuka.
+
+Lokasi dapat diubah:
+
+```bash
+sudo ARVEDEPLOY_BACKUP_DIR=/mnt/backup/arvedeploy \
+  ARVEDEPLOY_BACKUP_PASSPHRASE='passphrase-kuat' bash scripts/backup.sh
+```
+
+## 2. Verifikasi backup
+
+Cek arsip tanpa mengubah apa pun:
+
+```bash
+sudo ARVEDEPLOY_BACKUP_PASSPHRASE='passphrase-kuat' \
+  bash scripts/restore.sh --verify /var/backups/arvedeploy/arvedeploy-backup-<timestamp>.tar.gz.enc
+```
+
+Mode `--verify` mendekripsi arsip ke direktori sementara, memastikan
+`metadata.dump` bisa dibaca `pg_restore`, lalu menampilkan jumlah tabel dan file
+konfigurasi. Database dan `/etc/arvedeploy` tidak disentuh. Lakukan ini secara
+berkala, karena backup yang tidak pernah dicek belum tentu bisa dipulihkan.
+
+Passphrase minimal 12 karakter. Backup memeriksa hasil `pg_dump` sebelum
+mengenkripsi dan menulis arsip secara atomik, sehingga arsip yang terpotong
+tidak pernah terlihat seperti arsip valid.
+
+## 3. Restore
+
+Restore menimpa database control plane dan `/etc/arvedeploy`.
+
+```bash
+sudo ARVEDEPLOY_BACKUP_PASSPHRASE='passphrase-kuat' \
+  bash scripts/restore.sh /var/backups/arvedeploy/arvedeploy-backup-<timestamp>.tar.gz.enc
+```
+
+Perilaku script:
+
+1. Mendekripsi dan memeriksa arsip lebih dulu. Passphrase salah atau arsip
+   rusak berhenti di sini tanpa mengubah apa pun.
+2. Menghentikan `arvedeploy-worker` dan `arvedeploy-api`.
+3. Menjalankan `pg_restore --clean --if-exists --single-transaction`. Bila ada
+   langkah yang gagal, seluruh restore database dibatalkan.
+4. Menyalin isi `etc_arvedeploy/` ke `/etc/arvedeploy/`.
+5. Menyalakan kembali API dan worker, juga ketika langkah 3 atau 4 gagal.
+
+Setelah worker menyala, release aktif setiap project Go dijalankan ulang dan
+Nginx diarahkan ulang secara otomatis. Bila backup berasal dari versi yang lebih
+lama, jalankan ulang `scripts/install.sh` agar migration baru diterapkan.
+
+Variabel opsional: `ARVEDEPLOY_DB_NAME` (default `arvedeploy`),
+`ARVEDEPLOY_ETC_DIR` (default `/etc/arvedeploy`), `ARVEDEPLOY_BACKUP_DIR`,
+`ARVEDEPLOY_BACKUP_RETENTION_DAYS` (default 7).
+
+Alur backup → verify → passphrase salah → restore diuji otomatis di CI
+(`scripts/ci/backup-restore-e2e.sh`) dengan PostgreSQL sungguhan.
+
+Setelah restore:
+
+```bash
+systemctl status arvedeploy-api arvedeploy-worker
+curl -fsS http://127.0.0.1:8080/healthz
+sudo nginx -t
+```
+
+Login dan cek daftar project, membership, domain, serta satu deployment.
+Jika API gagal start, periksa `journalctl -u arvedeploy-api` dan pastikan
+environment file serta master key berasal dari backup yang sama dengan database.
+
+## 4. Recovery skenario umum
+
+### Database rusak, konfigurasi masih baik
+
+1. Backup konfigurasi saat ini bila masih bisa dibaca.
+2. Restore arsip terbaru yang tervalidasi.
+3. Jalankan migration installer bila versi binary lebih baru.
+4. Health check dan login.
+
+### Konfigurasi hilang, database masih baik
+
+1. Jalankan ulang installer untuk membuat ulang `/etc/arvedeploy` dan unit.
+2. Jangan menjalankan `pg_restore` bila database masih sehat.
+3. Jika master key berubah, token GitHub dan env var terenkripsi lama tidak
+   dapat didekripsi; restore master key dari backup atau hubungkan ulang GitHub
+   dan masukkan ulang env var.
+
+### Release aplikasi hilang
+
+1. Pastikan metadata project masih ada.
+2. Deploy ulang commit yang sama dari Git atau upload artifact.
+3. Jangan mengandalkan backup metadata untuk memulihkan kode aplikasi.
+
+### Passphrase hilang
+
+Arsip tidak dapat dipulihkan. Gunakan backup database eksternal bila tersedia,
+atau mulai dari metadata baru dan deploy ulang aplikasi.
+
+## 5. Retensi dan otomatisasi
+
+- Retensi default 7 hari. Sesuaikan dengan kebijakan dan kapasitas disk.
+- Jadwalkan backup harian via cron/systemd timer milik operator.
+- Salin arsip ke storage eksternal; backup di host yang sama tidak melindungi
+  dari kehilangan disk.
+- Uji restore minimal sekali sebelum produksi dan setelah perubahan skema.
+- Jangan menaruh passphrase di unit file, shell history, atau repository.
+
+## 6. Yang belum diuji
+
+- Backup dan restore end-to-end di VM staging.
+- Restore database dengan data produksi nyata.
+- Restore setelah migration destruktif.
+- Rotasi master key dan dampaknya pada secret terenkripsi.
+- Uji passphrase salah, arsip korup, dan disk penuh.
+
+Tes ini wajib dilakukan di staging sebelum mengandalkan backup untuk produksi.

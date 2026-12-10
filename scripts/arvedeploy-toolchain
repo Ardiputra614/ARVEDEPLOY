@@ -1,0 +1,334 @@
+#!/bin/sh
+# arvedeploy-toolchain: report and install the language toolchains used by
+# source builds and app runtimes (Go, Node.js, PHP via FrankenPHP + Composer).
+#
+# Usage:
+#   arvedeploy-toolchain status            JSON array, one object per toolchain
+#   arvedeploy-toolchain ensure <name>     install <name> only if it is missing
+#   arvedeploy-toolchain install <name>    (re)install the pinned version
+#
+# Go, Node.js and PHP downloads are pinned and verified with SHA-256 and live
+# in ${TOOLCHAIN_DIR}; system packages are never touched, so other
+# applications on the host keep their own Go/Node/PHP. MariaDB (database
+# server for PHP apps) is the one exception: it comes from the signed Ubuntu
+# packages and runs as the system mariadb service, bound to localhost.
+set -eu
+
+TOOLCHAIN_DIR="${ARVEDEPLOY_TOOLCHAIN_DIR:-/opt/arvedeploy-toolchain}"
+STATE_DIR="${TOOLCHAIN_DIR}/.state"
+umask 022
+
+# Pins. Go and Node match scripts/install.sh (a test keeps them in sync).
+GO_VERSION_PIN="1.22.12"
+GO_SHA_AMD64="4fa4f869b0f7fc6bb1eb2660e74657fbf04cdd290b5aef905585c86051b34d43"
+GO_SHA_ARM64="fd017e647ec28525e86ae8203236e0653242722a7436929b1f775744e26278e7"
+NODE_VERSION_PIN="20.18.1"
+NODE_SHA_X64="c6fa75c841cbffac851678a472f2a5bd612fff8308ef39236190e1f8dbb0e567"
+NODE_SHA_ARM64="44d1ffc5905c005ace4515ca6f8c090c4c7cfce3a9a67df0dba35c727590b8f6"
+FRANKENPHP_VERSION_PIN="1.13.1"
+FRANKENPHP_SHA_X86_64="5c8b81c1d093fbc188f4ee09ed9bde6e5ef4f40c9a22b453fb60eeaf8b161767"
+FRANKENPHP_SHA_AARCH64="9cb3a31d10c7e8bf2448d599937bda889bdff8d3934011ee1b6a40e4fab5c5a5"
+COMPOSER_VERSION_PIN="2.11.3"
+COMPOSER_SHA="04f8b003da4e3a2459056591fbfebd02b4dc3e5adeb158616b90cf55a65113ec"
+PHP_WRAPPER_MARK="arvedeploy-php-wrapper-v2"
+
+fail() {
+  echo "arvedeploy-toolchain: $*" >&2
+  exit 1
+}
+
+json_escape() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\n\r'
+}
+
+arch() {
+  case "$(uname -m)" in
+    x86_64|amd64) echo x86_64 ;;
+    aarch64|arm64) echo aarch64 ;;
+    *) fail "unsupported CPU architecture: $(uname -m)" ;;
+  esac
+}
+
+valid_name() {
+  case "$1" in
+    go|node|php|mariadb) ;;
+    *) fail "unknown toolchain: $1 (expected go, node, php or mariadb)" ;;
+  esac
+}
+
+# --- detection ------------------------------------------------------------
+# Each detector prints "version<TAB>path<TAB>source" or nothing. Only binaries
+# on the build helper's fixed PATH count (see scripts/arvedeploy-build).
+
+detect_go() {
+  for c in "${TOOLCHAIN_DIR}/go/bin/go" /usr/local/go/bin/go /usr/local/bin/go /usr/bin/go; do
+    [ -x "$c" ] || continue
+    v="$("$c" env GOVERSION 2>/dev/null | sed 's/^go//')" || continue
+    [ -n "$v" ] || continue
+    if printf '%s\n%s\n' "1.22" "$v" | sort -V -C; then
+      src=system
+      case "$c" in "${TOOLCHAIN_DIR}"/*) src=arvedeploy ;; esac
+      printf '%s\t%s\t%s\n' "$v" "$c" "$src"
+      return 0
+    fi
+  done
+}
+
+detect_node() {
+  for c in "${TOOLCHAIN_DIR}/node/bin/node" /usr/local/bin/node /usr/bin/node; do
+    [ -x "$c" ] || continue
+    [ -x "${c%/*}/npm" ] || continue
+    v="$("$c" -v 2>/dev/null | sed 's/^v//')" || continue
+    major="${v%%.*}"
+    case "$major" in ''|*[!0-9]*) continue ;; esac
+    if [ "$major" -ge 18 ]; then
+      src=system
+      case "$c" in "${TOOLCHAIN_DIR}"/*) src=arvedeploy ;; esac
+      printf '%s\t%s\t%s\n' "$v" "$c" "$src"
+      return 0
+    fi
+  done
+}
+
+# PHP is only provided by the ARVEDEPLOY FrankenPHP build: the runtime serves
+# PHP apps with FrankenPHP, so a system php-cli alone is not enough.
+detect_php() {
+  f="${TOOLCHAIN_DIR}/php/bin/frankenphp"
+  [ -x "$f" ] || return 0
+  [ -x "${TOOLCHAIN_DIR}/php/bin/php" ] || return 0
+  [ -x "${TOOLCHAIN_DIR}/php/bin/composer" ] || return 0
+  # Older wrappers did not translate php options; reinstall to replace them.
+  grep -q "${PHP_WRAPPER_MARK}" "${TOOLCHAIN_DIR}/php/bin/php" 2>/dev/null || return 0
+  out="$("$f" version 2>/dev/null)" || return 0
+  phpv="$(printf '%s' "$out" | sed -n 's/.*PHP \([0-9][0-9.]*\).*/\1/p' | head -n1)"
+  fv="$(printf '%s' "$out" | sed -n 's/^FrankenPHP v\{0,1\}\([0-9][0-9.]*\).*/\1/p' | head -n1)"
+  printf '%s\t%s\t%s\n' "PHP ${phpv:-?} (FrankenPHP ${fv:-?}, Composer ${COMPOSER_VERSION_PIN})" "$f" arvedeploy
+}
+
+detect_mariadb() {
+  for c in /usr/sbin/mariadbd /usr/sbin/mysqld; do
+    [ -x "$c" ] || continue
+    command -v mariadb >/dev/null 2>&1 || command -v mysql >/dev/null 2>&1 || continue
+    v="$("$c" --version 2>/dev/null | sed -n 's/.*Ver \([0-9][0-9.]*\)-MariaDB.*/\1/p' | head -n1)"
+    [ -n "$v" ] || continue
+    running="stopped"
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet mariadb 2>/dev/null; then
+      running="running"
+    fi
+    printf '%s\t%s\t%s\n' "MariaDB ${v} (${running})" "$c" system
+    return 0
+  done
+}
+
+# --- install --------------------------------------------------------------
+
+download_checked() {
+  url="$1" dest="$2" sha="$3"
+  curl -fsSL --retry 3 --connect-timeout 20 "$url" -o "$dest" || fail "download failed: $url"
+  printf '%s  %s\n' "$sha" "$dest" | sha256sum -c - >/dev/null 2>&1 \
+    || fail "checksum mismatch for $url"
+}
+
+install_go() {
+  case "$(arch)" in
+    x86_64) a=amd64; sha="${GO_SHA_AMD64}" ;;
+    aarch64) a=arm64; sha="${GO_SHA_ARM64}" ;;
+  esac
+  tmp="$(mktemp -d "${TOOLCHAIN_DIR}/.tmp.go.XXXXXX")"
+  download_checked "https://dl.google.com/go/go${GO_VERSION_PIN}.linux-${a}.tar.gz" "$tmp/go.tgz" "$sha"
+  tar -C "$tmp" -xzf "$tmp/go.tgz"
+  rm -rf "${TOOLCHAIN_DIR}/go.old"
+  [ ! -d "${TOOLCHAIN_DIR}/go" ] || mv "${TOOLCHAIN_DIR}/go" "${TOOLCHAIN_DIR}/go.old"
+  mv "$tmp/go" "${TOOLCHAIN_DIR}/go"
+  rm -rf "$tmp" "${TOOLCHAIN_DIR}/go.old"
+}
+
+install_node() {
+  case "$(arch)" in
+    x86_64) a=x64; sha="${NODE_SHA_X64}" ;;
+    aarch64) a=arm64; sha="${NODE_SHA_ARM64}" ;;
+  esac
+  tmp="$(mktemp -d "${TOOLCHAIN_DIR}/.tmp.node.XXXXXX")"
+  download_checked "https://nodejs.org/dist/v${NODE_VERSION_PIN}/node-v${NODE_VERSION_PIN}-linux-${a}.tar.xz" "$tmp/node.txz" "$sha"
+  mkdir "$tmp/node"
+  tar -C "$tmp/node" --strip-components=1 -xJf "$tmp/node.txz"
+  rm -rf "${TOOLCHAIN_DIR}/node.old"
+  [ ! -d "${TOOLCHAIN_DIR}/node" ] || mv "${TOOLCHAIN_DIR}/node" "${TOOLCHAIN_DIR}/node.old"
+  mv "$tmp/node" "${TOOLCHAIN_DIR}/node"
+  rm -rf "$tmp" "${TOOLCHAIN_DIR}/node.old"
+}
+
+install_php() {
+  case "$(arch)" in
+    x86_64) sha="${FRANKENPHP_SHA_X86_64}" ;;
+    aarch64) sha="${FRANKENPHP_SHA_AARCH64}" ;;
+  esac
+  tmp="$(mktemp -d "${TOOLCHAIN_DIR}/.tmp.php.XXXXXX")"
+  mkdir -p "$tmp/php/bin" "$tmp/php/lib"
+  download_checked "https://github.com/php/frankenphp/releases/download/v${FRANKENPHP_VERSION_PIN}/frankenphp-linux-$(arch)" \
+    "$tmp/php/bin/frankenphp" "$sha"
+  download_checked "https://getcomposer.org/download/${COMPOSER_VERSION_PIN}/composer.phar" \
+    "$tmp/php/lib/composer.phar" "${COMPOSER_SHA}"
+  chmod 0755 "$tmp/php/bin/frankenphp"
+  chmod 0644 "$tmp/php/lib/composer.phar"
+  # php and composer are thin wrappers around the FrankenPHP binary's
+  # embedded CLI. PHP_BINARY makes Composer scripts ("@php artisan ...")
+  # call the wrapper instead of the FrankenPHP server command.
+  #
+  # FrankenPHP's php-cli (PHP < 8.6) treats the first argument that does not
+  # start with "-" as the script, so "php -d memory_limit=1G artisan" (how
+  # Composer runs "@php" scripts) would try to execute "memory_limit=1G".
+  # The wrapper translates the common php options: -d values go to a
+  # temporary ini file loaded through PHP_INI_SCAN_DIR.
+  cat > "$tmp/php/bin/php" <<EOF
+#!/bin/sh
+# ${PHP_WRAPPER_MARK}
+export PHP_BINARY="${TOOLCHAIN_DIR}/php/bin/php"
+ini=""
+while [ "\$#" -gt 0 ]; do
+  case "\$1" in
+    -d) [ "\$#" -ge 2 ] || break; ini="\${ini}\$2
+"; shift 2 ;;
+    -d?*) ini="\${ini}\${1#-d}
+"; shift ;;
+    -c|-z) [ "\$#" -ge 2 ] || break; shift 2 ;;
+    -n|-q|-e|-H|-C) shift ;;
+    -f) shift; break ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+done
+if [ -n "\${ini}" ]; then
+  d="\$(mktemp -d "\${TMPDIR:-/tmp}/arvedeploy-php.XXXXXX")"
+  printf '%s' "\${ini}" > "\${d}/zz-cli.ini"
+  # A leading ":" keeps the default scan directory and adds this one.
+  export PHP_INI_SCAN_DIR="\${PHP_INI_SCAN_DIR:-}:\${d}"
+fi
+exec "${TOOLCHAIN_DIR}/php/bin/frankenphp" php-cli "\$@"
+EOF
+  cat > "$tmp/php/bin/composer" <<EOF
+#!/bin/sh
+export PHP_BINARY="${TOOLCHAIN_DIR}/php/bin/php"
+exec "${TOOLCHAIN_DIR}/php/bin/frankenphp" php-cli "${TOOLCHAIN_DIR}/php/lib/composer.phar" "\$@"
+EOF
+  chmod 0755 "$tmp/php/bin/php" "$tmp/php/bin/composer"
+  "$tmp/php/bin/frankenphp" version >/dev/null 2>&1 || fail "downloaded FrankenPHP does not run on this host"
+  rm -rf "${TOOLCHAIN_DIR}/php.old"
+  [ ! -d "${TOOLCHAIN_DIR}/php" ] || mv "${TOOLCHAIN_DIR}/php" "${TOOLCHAIN_DIR}/php.old"
+  mv "$tmp/php" "${TOOLCHAIN_DIR}/php"
+  rm -rf "$tmp" "${TOOLCHAIN_DIR}/php.old"
+}
+
+install_mariadb() {
+  command -v apt-get >/dev/null 2>&1 || fail "MariaDB install needs apt-get (Ubuntu/Debian)"
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq >&2
+  apt-get install -y -qq mariadb-server mariadb-client >&2
+  # Ubuntu's package binds to 127.0.0.1 only; keep it that way.
+  systemctl enable --now mariadb >&2
+  i=0
+  until mariadb-admin --protocol=socket ping >/dev/null 2>&1; do
+    i=$((i + 1))
+    [ "$i" -lt 60 ] || fail "MariaDB did not start"
+    sleep 1
+  done
+}
+
+# do_install runs with the toolchain directory writable. One install per
+# toolchain at a time; the state file lets status show progress and errors.
+do_install() {
+  name="$1"
+  mkdir -p "${TOOLCHAIN_DIR}" "${STATE_DIR}"
+  chmod 0755 "${TOOLCHAIN_DIR}"
+  exec 9>"${STATE_DIR}/${name}.lock"
+  flock 9
+  if [ "${2:-}" = ensure ] && [ -n "$("detect_${name}")" ]; then
+    rm -f "${STATE_DIR}/${name}.state"
+    return 0
+  fi
+  printf 'installing\n' > "${STATE_DIR}/${name}.state"
+  if ( "install_${name}" ) 2>"${STATE_DIR}/${name}.err"; then
+    rm -f "${STATE_DIR}/${name}.state" "${STATE_DIR}/${name}.err"
+    echo "${name}: $("detect_${name}" | cut -f1)"
+  else
+    printf 'failed\n' > "${STATE_DIR}/${name}.state"
+    cat "${STATE_DIR}/${name}.err" >&2
+    exit 1
+  fi
+}
+
+# The API and worker run with ProtectSystem=strict and this helper inherits
+# their read-only view through sudo. Run the install as its own transient unit
+# so /opt is writable, the same way arvedeploy-runtime creates groups.
+run_install() {
+  name="$1" mode="$2"
+  # Fast path: nothing to do, no transient unit needed.
+  if [ "${mode}" = ensure ] && [ -n "$("detect_${name}")" ]; then
+    return 0
+  fi
+  if [ "$(id -u)" -eq 0 ] && [ -z "${ARVEDEPLOY_TOOLCHAIN_UNIT:-}" ] \
+    && [ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1; then
+    exec systemd-run --quiet --wait --pipe --collect --service-type=oneshot \
+      --unit="arvedeploy-toolchain-${name}-$$" \
+      --setenv=ARVEDEPLOY_TOOLCHAIN_UNIT=1 \
+      --setenv=ARVEDEPLOY_TOOLCHAIN_DIR="${TOOLCHAIN_DIR}" \
+      -- "$(readlink -f "$0")" "${mode}" "${name}"
+  fi
+  [ "$(id -u)" -eq 0 ] || [ -n "${ARVEDEPLOY_TOOLCHAIN_DIR:-}" ] || fail "must run as root"
+  do_install "$name" "$mode"
+}
+
+status() {
+  printf '['
+  first=1
+  for name in go node php mariadb; do
+    line="$("detect_${name}" || true)"
+    state=""
+    [ ! -f "${STATE_DIR}/${name}.state" ] || state="$(cat "${STATE_DIR}/${name}.state")"
+    # An install that died leaves "installing" behind; trust it only while
+    # the install lock is still held. A read-only open is enough for flock.
+    if [ "$state" = installing ] && [ -f "${STATE_DIR}/${name}.lock" ]; then
+      if ( exec 8<"${STATE_DIR}/${name}.lock" && flock -n 8 ); then
+        state=failed
+      fi
+    fi
+    err=""
+    if [ "$state" = failed ]; then
+      err="$(tail -c 400 "${STATE_DIR}/${name}.err" 2>/dev/null || true)"
+      [ -n "$err" ] || err="install was interrupted"
+    fi
+    if [ -n "$line" ]; then
+      installed=true
+      version="$(printf '%s' "$line" | cut -f1)"
+      path="$(printf '%s' "$line" | cut -f2)"
+      source="$(printf '%s' "$line" | cut -f3)"
+    else
+      installed=false version="" path="" source=""
+    fi
+    if [ -z "$state" ]; then
+      if [ "$installed" = true ]; then state=ready; else state=missing; fi
+    fi
+    [ "$first" -eq 1 ] || printf ','
+    first=0
+    printf '{"name":"%s","installed":%s,"version":"%s","path":"%s","source":"%s","state":"%s","error":"%s"}' \
+      "$name" "$installed" "$(json_escape "$version")" "$(json_escape "$path")" \
+      "$(json_escape "$source")" "$(json_escape "$state")" "$(json_escape "$err")"
+  done
+  printf ']\n'
+}
+
+command="${1:-}"
+case "$command" in
+  status)
+    [ "$#" -eq 1 ] || fail "usage: status"
+    status
+    ;;
+  ensure|install)
+    [ "$#" -eq 2 ] || fail "usage: $command <go|node|php>"
+    valid_name "$2"
+    run_install "$2" "$command"
+    ;;
+  *)
+    fail "usage: status | ensure <go|node|php> | install <go|node|php>"
+    ;;
+esac

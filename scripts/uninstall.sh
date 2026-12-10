@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ARVEDEPLOY Safe Uninstaller
+# Default: removes services, binaries, and ARVEDEPLOY-owned nginx config while
+# preserving PostgreSQL data, releases, application data, and backups.
+
+PURGE_DATA=false
+if [[ "${1:-}" == "--purge-data" ]]; then
+  PURGE_DATA=true
+fi
+
+if [[ "${EUID}" -ne 0 ]]; then
+  echo "Error: run as root (sudo)." >&2
+  exit 1
+fi
+
+NGINX_APP_DIR="/etc/nginx/arvedeploy.d"
+NGINX_INCLUDE="/etc/nginx/conf.d/arvedeploy-sites.conf"
+DASHBOARD_VHOST="/etc/nginx/sites-available/arvedeploy.conf"
+DASHBOARD_LINK="/etc/nginx/sites-enabled/arvedeploy.conf"
+
+systemctl stop arvedeploy-api arvedeploy-worker 2>/dev/null || true
+# Stop only ARVEDEPLOY-owned transient application units.
+for unit in $(systemctl list-units --plain --no-legend 'arvedeploy-app-*.service' 2>/dev/null | awk '{print $1}'); do
+  systemctl stop "$unit" 2>/dev/null || true
+  systemctl reset-failed "$unit" 2>/dev/null || true
+done
+# Services use KillMode=process so deployed native applications keep running
+# across a service restart. Stop legacy process-mode applications explicitly.
+if command -v pkill >/dev/null 2>&1; then
+  pkill -u arvedeploy -f '/var/lib/arvedeploy/releases/' 2>/dev/null || true
+fi
+systemctl disable arvedeploy-api arvedeploy-worker 2>/dev/null || true
+rm -f /etc/systemd/system/arvedeploy-api.service /etc/systemd/system/arvedeploy-worker.service
+systemctl daemon-reload
+rm -rf /opt/arvedeploy
+# Privileged helpers and the sudoers allowlist grant the control-plane workers
+# their narrow root operations. Remove them together with the services.
+rm -f /usr/local/sbin/arvedeploy-build \
+      /usr/local/sbin/arvedeploy-runtime \
+      /usr/local/sbin/arvedeploy-certbot
+rm -f /etc/sudoers.d/arvedeploy-nginx
+# Panel port mode (arvedeploy-panel): its conf.d map and port-80 catch-all.
+rm -f /etc/nginx/conf.d/arvedeploy-panel.conf /etc/nginx/sites-enabled/arvedeploy-default.conf \
+  /etc/nginx/sites-available/arvedeploy-default.conf /usr/local/sbin/arvedeploy-panel
+rm -rf /usr/local/share/arvedeploy
+rm -f /etc/letsencrypt/renewal-hooks/deploy/arvedeploy-nginx-reload.sh
+
+# Remove only ARVEDEPLOY-managed nginx configuration. User sites, the default
+# site, and any unrelated vhost are never touched.
+nginx_changed=false
+if [[ -L "${DASHBOARD_LINK}" ]]; then
+  rm -f "${DASHBOARD_LINK}"
+  nginx_changed=true
+fi
+if [[ -f "${DASHBOARD_VHOST}" ]] && grep -q 'Managed by ARVEDEPLOY' "${DASHBOARD_VHOST}"; then
+  rm -f "${DASHBOARD_VHOST}"
+  nginx_changed=true
+elif [[ -f "${DASHBOARD_VHOST}" ]]; then
+  echo "Warning: ${DASHBOARD_VHOST} is not marked as ARVEDEPLOY-managed; leaving it in place."
+fi
+if [[ -f "${NGINX_INCLUDE}" ]] && grep -qF "${NGINX_APP_DIR}/*.conf;" "${NGINX_INCLUDE}"; then
+  rm -f "${NGINX_INCLUDE}"
+  nginx_changed=true
+fi
+if [[ -d "${NGINX_APP_DIR}" ]]; then
+  # Application vhosts are named proj_<hex>-<hostname>.conf by the worker.
+  find "${NGINX_APP_DIR}" -maxdepth 1 -type f -name 'proj_*.conf' -delete 2>/dev/null || true
+  rmdir --ignore-fail-on-non-empty "${NGINX_APP_DIR}" 2>/dev/null || true
+  nginx_changed=true
+fi
+if [[ "${nginx_changed}" == "true" ]] && command -v nginx >/dev/null 2>&1; then
+  if nginx -t >/dev/null 2>&1; then
+    systemctl reload nginx 2>/dev/null || true
+  else
+    echo "Warning: nginx configuration test failed after removal; not reloading nginx." >&2
+  fi
+fi
+
+echo "Removed ARVEDEPLOY services, binaries, privileged helpers, sudoers allowlist, and managed nginx config."
+echo "Preserved: /etc/arvedeploy, /var/lib/arvedeploy, application releases/data, and PostgreSQL database."
+
+if [[ "${PURGE_DATA}" == "true" ]]; then
+  echo "WARNING: --purge-data requested. Paths to delete: /etc/arvedeploy /var/lib/arvedeploy /var/cache/arvedeploy /var/log/arvedeploy"
+  read -r -p "Type DELETE_ALL_DATA to confirm permanent removal: " CONFIRM
+  if [[ "${CONFIRM}" == "DELETE_ALL_DATA" ]]; then
+    rm -rf /etc/arvedeploy /var/lib/arvedeploy /var/cache/arvedeploy /var/log/arvedeploy
+    # Remove per-project runtime groups only after their release trees are gone.
+    while IFS=: read -r group _; do
+      [[ "${group}" == arvedeploy-app-* ]] && groupdel "${group}" 2>/dev/null || true
+    done < <(getent group | grep -E '^arvedeploy-app-')
+    echo "Data directories and per-project runtime groups removed."
+  else
+    echo "Aborted data deletion."
+  fi
+fi

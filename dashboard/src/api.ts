@@ -1,0 +1,162 @@
+// Session uses HttpOnly cookie; CSRF token is kept in memory only (never localStorage).
+let csrfToken = '';
+
+export function setCsrfToken(token: string) {
+  csrfToken = token;
+}
+
+export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(init.headers as Record<string, string> | undefined),
+  };
+  if (init.method && init.method !== 'GET' && csrfToken) {
+    headers['X-CSRF-Token'] = csrfToken;
+  }
+  const res = await fetch(path, {
+    ...init,
+    credentials: 'same-origin',
+    headers,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
+  }
+  return data as T;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  slug: string;
+  repo_full_name?: string;
+  branch: string;
+  preset: 'react-static' | 'go-binary' | 'nextjs-node' | 'laravel' | 'wordpress';
+  status: string;
+  health_check_path: string;
+  output_dir?: string;
+  build_target?: string;
+  github_installation_id?: number;
+  created_at?: string;
+}
+
+export interface GitHubConnection {
+  connected: boolean;
+  account?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface GitHubRepo {
+  full_name: string;
+  private: boolean;
+  archived: boolean;
+  default_branch: string;
+  installation_id?: number;
+  account?: string;
+}
+
+export interface GitHubInstallation {
+  id: number;
+  account_login: string;
+  account_type: string;
+  created_at: string;
+}
+
+export interface GitHubAppStatus {
+  configured: boolean;
+  slug?: string;
+  installations: GitHubInstallation[];
+}
+
+export interface AuthProviders {
+  password: boolean;
+  github: { web: boolean; device: boolean };
+}
+
+export interface DeviceLoginStart {
+  login_id: string;
+  user_code: string;
+  verification_uri: string;
+  expires_in: number;
+  interval: number;
+}
+
+export interface SessionUser {
+  id?: string;
+  email: string;
+  github_login?: string;
+}
+
+/** Deployment statuses that will not change any more. */
+export const TERMINAL_STATUSES = ['SUCCESS', 'FAILED', 'CANCELLED', 'SUPERSEDED', 'ROLLED_BACK'];
+
+export function statusBadge(status: string): string {
+  if (status === 'SUCCESS' || status === 'active') return 'ok';
+  if (status === 'FAILED' || status === 'degraded') return 'err';
+  return 'warn';
+}
+
+/** Turns a repository name into a valid project slug. */
+export function slugify(v: string): string {
+  return v
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 63);
+}
+
+export interface GitHubBranch {
+  name: string;
+  protected: boolean;
+}
+
+export interface Deployment {
+  id: string;
+  project_id: string;
+  commit_sha: string;
+  status: string;
+  trigger_type: string;
+  release_id?: string;
+  error_message?: string;
+  started_at: string;
+  finished_at?: string;
+}
+
+export interface Domain {
+  id: string;
+  project_id: string;
+  hostname: string;
+  tls_status: string;
+  verification_status: string;
+}
+
+export interface EnvVar {
+  id: string;
+  project_id: string;
+  key: string;
+  scope: 'build' | 'runtime';
+  masked_value: string;
+  updated_at: string;
+}
+
+export interface ServerMonitoring {
+  free_disk_bytes: number;
+  free_mem_bytes: number;
+  total_mem_bytes: number;
+  cpu_percent: number;
+  access_mode: string;
+  ssl_mode: string;
+  build_concurrency: number;
+  apply_concurrency: number;
+}
+
+export interface NotificationItem {
+  id: string;
+  project_id?: string;
+  severity: 'info' | 'warning' | 'critical';
+  title: string;
+  message: string;
+  created_at: string;
+}

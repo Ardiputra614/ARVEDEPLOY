@@ -1,0 +1,121 @@
+# Development/reference stack only. For a production server use scripts/install.sh
+# on the host (native deployment). This compose file intentionally requires
+# explicit secrets and must never be started with default credentials.
+#
+# The nginx service is a placeholder: deploy/nginx/arvedeploy.conf.tmpl targets a
+# host install (127.0.0.1 upstream) and the dashboard build is not mounted here.
+# Do not treat this stack as a production reverse proxy until it is completed
+# and tested end-to-end.
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: arvedeploy-postgres
+    environment:
+      POSTGRES_USER: arvedeploy
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: arvedeploy
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U arvedeploy"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - arvedeploy
+
+  api:
+    build: .
+    container_name: arvedeploy-api
+    environment:
+      ARVEDEPLOY_ENV: production
+      ARVEDEPLOY_DB_DSN: postgres://arvedeploy:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/arvedeploy?sslmode=disable
+      ARVEDEPLOY_MASTER_KEY: ${MASTER_KEY:?set MASTER_KEY to 64 hex chars}
+      ARVEDEPLOY_WEBHOOK_SECRET: ${WEBHOOK_SECRET:?set WEBHOOK_SECRET}
+      # Required only on the first boot of an empty database; the API fails
+      # closed in production when there are no users and these are unset.
+      ARVEDEPLOY_BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
+      ARVEDEPLOY_BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
+      ARVEDEPLOY_LISTEN_ADDR: 0.0.0.0:8080
+      ARVEDEPLOY_SSL_MODE: auto
+      ARVEDEPLOY_ACCESS_MODE: both
+      ARVEDEPLOY_CANONICAL_DOMAIN: ${CANONICAL_DOMAIN:-}
+      # Container deployments intentionally run applications as processes inside
+      # the container. Native VPS installs use the systemd sandbox instead.
+      ARVEDEPLOY_RUNTIME_MODE: process
+      ARVEDEPLOY_ALLOW_PROCESS_RUNTIME: "1"
+    volumes:
+      - arvedeploy_data:/var/lib/arvedeploy
+    ports:
+      # Bound to loopback so the API is not reachable directly, bypassing nginx/TLS.
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - arvedeploy
+    restart: unless-stopped
+
+  worker:
+    build: .
+    container_name: arvedeploy-worker
+    command: ["/usr/local/bin/arvedeploy-worker"]
+    environment:
+      ARVEDEPLOY_ENV: production
+      ARVEDEPLOY_DB_DSN: postgres://arvedeploy:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/arvedeploy?sslmode=disable
+      ARVEDEPLOY_MASTER_KEY: ${MASTER_KEY:?set MASTER_KEY to 64 hex chars}
+      ARVEDEPLOY_WEBHOOK_SECRET: ${WEBHOOK_SECRET:?set WEBHOOK_SECRET}
+      ARVEDEPLOY_DATA_DIR: /var/lib/arvedeploy
+      ARVEDEPLOY_RELEASES_DIR: /var/lib/arvedeploy/releases
+      ARVEDEPLOY_PROJECTS_DIR: /var/lib/arvedeploy/projects
+      ARVEDEPLOY_NGINX_SITES_DIR: /etc/nginx/sites-enabled
+      ARVEDEPLOY_RUNTIME_MODE: process
+      ARVEDEPLOY_ALLOW_PROCESS_RUNTIME: "1"
+    volumes:
+      - arvedeploy_data:/var/lib/arvedeploy
+      - /etc/nginx/sites-enabled:/etc/nginx/sites-enabled:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - arvedeploy
+    restart: unless-stopped
+
+  nginx:
+    image: nginx:alpine
+    container_name: arvedeploy-nginx
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/nginx/arvedeploy.conf.tmpl:/etc/nginx/templates/arvedeploy.conf.tmpl:ro
+      - /etc/nginx/sites-enabled:/etc/nginx/sites-enabled:ro
+      - /var/lib/arvedeploy:/var/lib/arvedeploy:ro
+      - certbot_www:/var/www/certbot:ro
+      - certbot_etc:/etc/letsencrypt:ro
+    depends_on:
+      - api
+    networks:
+      - arvedeploy
+    restart: unless-stopped
+
+  certbot:
+    image: certbot/certbot
+    container_name: arvedeploy-certbot
+    volumes:
+      - certbot_etc:/etc/letsencrypt
+      - certbot_www:/var/www/certbot
+    entrypoint: "/bin/sh -c 'trap exit TERM; while :; do certbot renew; sleep 12h & wait $${!}; done'"
+    networks:
+      - arvedeploy
+
+volumes:
+  postgres_data:
+  arvedeploy_data:
+  certbot_www:
+  certbot_etc:
+
+networks:
+  arvedeploy:
+    driver: bridge

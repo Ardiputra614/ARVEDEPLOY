@@ -1,0 +1,92 @@
+# Changelog
+
+Semua perubahan penting pada ARVEDEPLOY dicatat di sini.
+Format mengikuti [Keep a Changelog](https://keepachangelog.com/) dan versi mengikuti SemVer.
+
+## [Unreleased]
+
+### Migration
+- `migrations/004_source_build.sql`: kolom `projects.output_dir` dan
+  `projects.build_target`, serta tabel `github_connections`.
+
+### Security
+- Production menolak runtime `process` kecuali opt-in eksplisit
+  `ARVEDEPLOY_ALLOW_PROCESS_RUNTIME=1`; host native wajib `systemd` agar kode
+  tenant tidak berjalan sebagai user control plane.
+- Build workspace tidak lagi `a+rwx`/`a+r`; diserahkan ke worker dengan mode
+  `0750/0640` sehingga tenant lain tidak dapat membaca/menimpa.
+- `ARVEDEPLOY_BUILD_DIRECT` hanya berlaku untuk non-root; build root selalu
+  melalui sandbox systemd.
+- Token file build wajib bukan hardlink dan dimiliki root/worker/invoker.
+- Nilai environment aplikasi menolak quote dan backslash untuk mencegah
+  injeksi EnvironmentFile systemd.
+- State proses tanpa start time tidak dianggap cocok (guard PID reuse).
+- Rollback dan log stream mengembalikan 404 seragam agar tidak membocorkan
+  keberadaan deployment tenant lain; audit endpoint dibatasi ke owner.
+- Installer memvalidasi `--domain` sebagai hostname dan mengutipnya di env file;
+  password database menolak karakter yang tidak aman.
+- Helper runtime/build mendapat `CapabilityBoundingSet=`, `RestrictNamespaces`,
+  `PrivateDevices`, `PrivateIPC`, `RemoveIPC`, `LockPersonality`,
+  `RestrictRealtime`, dan `RestrictAddressFamilies`.
+
+### Added
+- Installer `--skip-toolchain` untuk VPS offline atau deployment artifact-only:
+  tidak mengunduh Go/Node, tetapi source build gagal dengan pesan jelas sampai
+  toolchain dipasang manual. Versi pin Go 1.22.12 / Node.js 20.18.1 dan
+  `GOTOOLCHAIN=local` didokumentasikan di `docs/INSTALL.md`.
+- Deploy dari source GitHub: checkout commit penuh dan build `react-static`
+  (`npm ci`/`npm install` + `npm run build`, output `output_dir`) atau
+  `go-binary` (`go build -trimpath -buildvcs=false`, `build_target`).
+- Koneksi GitHub terenkripsi AES-256-GCM (owner-only) untuk verifikasi token,
+  daftar repository, dan daftar branch. Token tidak pernah dikembalikan API
+  atau ditulis ke log.
+- Helper privileged `arvedeploy-build` dengan allowlist argumen; checkout/build
+  berjalan sebagai `arvedeploy-apps` dalam transient systemd unit dengan
+  sandbox dan cgroup limit (`MemoryMax=1G`, `CPUQuota=200%`, `TasksMax=256`,
+  `RuntimeMaxSec=1200`).
+- Webhook `push` selalu rebuild dari source; deploy manual tanpa `commit_sha`
+  me-resolve head branch via `git ls-remote`.
+- Installer satu command: `curl -fsSL .../install.sh | sudo bash -s -- ...`
+  dengan bootstrap clone sementara dan prompt via `/dev/tty`.
+- Opsi `--dry-run` untuk preflight tanpa mengubah host.
+- Unduhan toolchain terpin (Go 1.22.12, Node.js 20.18.1) ke
+  `/opt/arvedeploy-toolchain` dengan verifikasi SHA-256; toolchain dipastikan
+  tersedia untuk source build.
+- Helper privileged `arvedeploy-runtime` dengan allowlist unit/path/port/env.
+- Runtime native berbasis transient systemd unit sebagai user
+  `arvedeploy-apps`, dengan `NoNewPrivileges`, `ProtectSystem=strict`,
+  `ProtectHome`, `PrivateTmp`, `MemoryMax`, `CPUQuota`, dan `TasksMax`.
+- Unit test allowlist Certbot dan helper runtime (positif dan negatif).
+
+### Changed
+- Installer tidak lagi menghapus `/etc/nginx/sites-enabled/default` atau vhost
+  aplikasi lain; konfigurasi ARVEDEPLOY di-backup sebelum upgrade.
+- Installer menolak konflik port 8080 dan domain yang sudah dipakai site lain.
+- Certbot wrapper hanya menerima `certonly --webroot` untuk domain/email valid.
+- Uninstaller menghentikan hanya unit `arvedeploy-app-*` milik ARVEDEPLOY, lalu
+  menghapus helper build/runtime/certbot dan sudoers allowlist.
+- Build output source divalidasi dengan kontrak artifact yang sama: menolak
+  symlink, special file, path escape, dan output di luar batas ukuran.
+- README difokuskan untuk operator produksi; instruksi development/CI dipindah
+  ke dokumentasi terpisah.
+
+### Security
+- Aplikasi hasil deployment tidak dapat membaca env control plane, DSN,
+  master key, webhook secret, atau file internal ARVEDEPLOY.
+- Argumen Certbot yang dapat memuat config/hook/plugin/path alternatif ditolak.
+- Runtime helper menolak unit di luar prefix `arvedeploy-app-`, release di luar
+  `/var/lib/arvedeploy/releases`, port di luar 1024–65535, dan env dengan
+  variabel `ARVEDEPLOY_*`.
+
+### Known limitations
+- Belum ada zero-downtime universal dan graceful connection draining.
+- Source build hanya mendukung `github.com` dengan perintah npm/go tetap; tidak
+  ada pnpm/yarn, submodule, Git LFS, private Go module, monorepo tooling, atau
+  Docker.
+- Kredensial GitHub App (private key/webhook) tetap dikonfigurasi manual; alur
+  yang diotomatiskan adalah koneksi token terenkripsi.
+- Build berjalan di host yang sama; sandbox systemd/cgroup membatasi tetapi
+  bukan isolasi setara VM.
+- Next.js, Docker, dan runtime lain masih ditolak.
+- Verifikasi host nyata (systemd/cgroup/nginx/Postgres/ACME/GitHub) masih
+  diperlukan.

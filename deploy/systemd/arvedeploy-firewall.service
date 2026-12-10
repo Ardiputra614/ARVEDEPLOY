@@ -1,0 +1,16 @@
+[Unit]
+Description=ARVEDEPLOY app port guard (block direct access to app ports)
+Documentation=https://github.com/Ardiputra614/ARVEDEPLOY
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target arvedeploy-worker.service
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/arvedeploy/firewall.nft
+ExecStop=/usr/sbin/nft delete table inet arvedeploy
+
+[Install]
+WantedBy=multi-user.target

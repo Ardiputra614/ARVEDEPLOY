@@ -1,0 +1,39 @@
+[Unit]
+Description=ARVEDEPLOY Control Plane API
+After=network.target postgresql.service
+Wants=postgresql.service
+
+[Service]
+Type=simple
+User=arvedeploy
+Group=arvedeploy
+EnvironmentFile=/etc/arvedeploy/arvedeploy.env
+ExecStart=/opt/arvedeploy/arvedeploy-api
+Restart=on-failure
+RestartSec=3
+# Native applications run as separate arvedeploy-app-* units, not as API
+# children. KillMode=process stops only the API process on restart/stop.
+KillMode=process
+UMask=0027
+LimitNOFILE=65535
+
+# NoNewPrivileges must remain disabled: the API drives nginx and certbot through
+# `sudo -n` when NginxUseSudo is enabled. CapabilityBoundingSet is intentionally
+# not restricted for the same reason (sudo needs to elevate).
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+# The worker only writes ARVEDEPLOY-owned nginx site files. The dashboard vhost
+# and every other nginx/Let's Encrypt path stay read-only; certbot writes
+# certificates as root through the constrained arvedeploy-certbot wrapper.
+ReadWritePaths=/var/lib/arvedeploy /var/log/arvedeploy /run/arvedeploy /etc/nginx/arvedeploy.d
+# Per-app caches created by the runtime helper (root-owned; the service user
+# cannot write here itself).
+ReadWritePaths=-/var/cache/arvedeploy
+# "sudo nginx -t" runs inside this unit's read-only view and must open nginx's
+# pid file, logs and temp paths; the unprivileged service user still cannot
+# write them (they are root-owned).
+ReadWritePaths=-/run/nginx.pid -/var/log/nginx -/var/lib/nginx
+
+[Install]
+WantedBy=multi-user.target

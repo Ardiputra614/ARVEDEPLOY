@@ -1,0 +1,119 @@
+#!/bin/sh
+# Constrained certbot wrapper for the ARVEDEPLOY service account.
+#
+# The API runs as the unprivileged arvedeploy user and invokes this script via
+# `sudo -n`. Only webroot issuance for validated hostnames is permitted; every
+# unknown option is rejected so this helper can never become a generic root
+# command or load attacker-controlled certbot configuration/hooks.
+set -eu
+
+CERTBOT_BIN="${ARVEDEPLOY_CERTBOT_REAL:-/usr/bin/certbot}"
+WEBROOT="/var/www/certbot"
+MAX_DOMAINS=20
+
+fail() {
+  echo "arvedeploy-certbot: $*" >&2
+  exit 2
+}
+
+validate_domain() {
+  domain="$1"
+  [ "${#domain}" -le 253 ] || fail "domain is too long"
+  case "$domain" in
+    *"*"*) fail "wildcard domains are not allowed" ;;
+    *","*) fail "pass one domain per -d argument" ;;
+    *..*) fail "invalid domain: $domain" ;;
+    .*|*.|*-*|*.-*) fail "invalid domain: $domain" ;;
+  esac
+  if ! printf '%s' "$domain" | grep -Eq '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$'; then
+    fail "invalid domain: $domain"
+  fi
+}
+
+validate_email() {
+  if ! printf '%s' "$1" | grep -Eq '^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}$'; then
+    fail "invalid email address"
+  fi
+}
+
+validate_cert_name() {
+  case "$1" in
+    */*|*..*|.*|*[!A-Za-z0-9._-]*) fail "invalid certificate name" ;;
+  esac
+}
+
+[ "$#" -ge 1 ] || fail "missing arguments"
+[ "$1" = "certonly" ] || fail "only 'certonly' is allowed"
+
+webroot_seen=false
+path_seen=false
+domain_count=0
+seen_certonly=false
+expect=""
+
+# Validate every argument in place so the original (validated) argument list
+# can be passed to certbot untouched.
+for arg in "$@"; do
+  if [ -n "$expect" ]; then
+    case "$expect" in
+      domain)
+        validate_domain "$arg"
+        domain_count=$((domain_count + 1))
+        [ "$domain_count" -le "$MAX_DOMAINS" ] || fail "too many domains"
+        ;;
+      email) validate_email "$arg" ;;
+      cert-name) validate_cert_name "$arg" ;;
+      webroot)
+        [ "$arg" = "$WEBROOT" ] || fail "webroot must be $WEBROOT"
+        webroot_seen=true
+        path_seen=true
+        ;;
+    esac
+    expect=""
+    continue
+  fi
+
+  case "$arg" in
+    certonly)
+      [ "$seen_certonly" = false ] || fail "unexpected 'certonly' argument"
+      seen_certonly=true
+      ;;
+    --webroot) webroot_seen=true ;;
+    -w|--webroot-path) expect=webroot ;;
+    --webroot-path=*)
+      [ "${arg#*=}" = "$WEBROOT" ] || fail "webroot must be $WEBROOT"
+      webroot_seen=true
+      path_seen=true
+      ;;
+    -d|--domain) expect=domain ;;
+    --domain=*)
+      validate_domain "${arg#*=}"
+      domain_count=$((domain_count + 1))
+      [ "$domain_count" -le "$MAX_DOMAINS" ] || fail "too many domains"
+      ;;
+    -m|--email) expect=email ;;
+    --email=*) validate_email "${arg#*=}" ;;
+    --cert-name) expect=cert-name ;;
+    --cert-name=*) validate_cert_name "${arg#*=}" ;;
+    --non-interactive|--agree-tos|--keep-until-expiring|--expand|--force-renewal|--renew-by-default|--staging)
+      ;;
+    *)
+      fail "option not allowed: $arg"
+      ;;
+  esac
+done
+
+[ -z "$expect" ] || fail "$expect option requires a value"
+[ "$webroot_seen" = true ] || fail "--webroot is required"
+[ "$path_seen" = true ] || fail "-w $WEBROOT is required"
+[ "$domain_count" -gt 0 ] || fail "at least one -d domain is required"
+
+# Certbot writes /etc/letsencrypt and /var/lib/letsencrypt, which the API and
+# worker units keep read-only (ProtectSystem=strict) for everything they start,
+# including this wrapper through sudo. Run the validated command as its own
+# short-lived systemd unit so it gets the normal root filesystem view.
+if [ "$(id -u)" -eq 0 ] && [ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1; then
+  exec systemd-run --quiet --wait --pipe --collect --service-type=oneshot \
+    --unit="arvedeploy-certbot-$$" -- "$CERTBOT_BIN" "$@"
+fi
+exec "$CERTBOT_BIN" "$@"

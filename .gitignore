@@ -1,0 +1,39 @@
+# Binaries
+bin/
+*.exe
+*.out
+
+# Dependencies
+node_modules/
+backend/vendor/
+
+# Build outputs
+dashboard/dist/
+dashboard/.vite/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+npm-debug.log*
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# Data directories
+data/
+*.db
+*.sqlite
+
+# graphify submodule (if used as submodule)
+graphify/

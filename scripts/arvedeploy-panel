@@ -1,0 +1,257 @@
+#!/usr/bin/env bash
+# arvedeploy-panel: where and how the ARVEDEPLOY panel is reachable.
+#
+#   arvedeploy-panel info              print the panel address
+#   arvedeploy-panel enable [PORT]     panel on its own port behind a random
+#                                      entry path (like aaPanel). PORT
+#                                      defaults to a random free port.
+#   arvedeploy-panel reset-entry       new random entry path; old links stop
+#                                      working
+#   arvedeploy-panel disable           classic mode: panel on port 80 at the
+#                                      server's IP and domain
+#   arvedeploy-panel apply             re-render nginx from the saved settings
+#
+# In port mode the panel answers 404 to everything until the browser has
+# opened http://SERVER:PORT/ENTRY once; that sets an HttpOnly cookie for 30
+# days. GitHub webhooks (/api/v1/webhooks/) stay reachable without it.
+# Port 80 then only serves app domains; unknown hosts get no answer.
+set -euo pipefail
+
+PANEL_ENV="${ARVEDEPLOY_PANEL_ENV:-/etc/arvedeploy/panel.env}"
+TEMPLATE="${ARVEDEPLOY_PANEL_TEMPLATE:-/usr/local/share/arvedeploy/panel.conf.tmpl}"
+NGINX_DIR="${ARVEDEPLOY_NGINX_DIR:-/etc/nginx}"
+SITE="${NGINX_DIR}/sites-available/arvedeploy.conf"
+SITE_LINK="${NGINX_DIR}/sites-enabled/arvedeploy.conf"
+MAP="${NGINX_DIR}/conf.d/arvedeploy-panel.conf"
+CATCHALL="${NGINX_DIR}/sites-available/arvedeploy-default.conf"
+CATCHALL_LINK="${NGINX_DIR}/sites-enabled/arvedeploy-default.conf"
+NO_RELOAD="${ARVEDEPLOY_PANEL_NO_RELOAD:-}"
+
+fail() {
+  echo "arvedeploy-panel: $*" >&2
+  exit 1
+}
+
+[[ "$(id -u)" -eq 0 || -n "${ARVEDEPLOY_PANEL_ENV:-}" ]] || fail "run as root (sudo)"
+
+MODE="" PORT="" ENTRY="" SECRET=""
+load() {
+  [[ -f "${PANEL_ENV}" ]] || return 0
+  # Plain KEY=value lines written by save(); never sourced.
+  MODE="$(sed -n 's/^PANEL_MODE=\([a-z]*\)$/\1/p' "${PANEL_ENV}" | head -n1)"
+  PORT="$(sed -n 's/^PANEL_PORT=\([0-9]*\)$/\1/p' "${PANEL_ENV}" | head -n1)"
+  ENTRY="$(sed -n 's/^PANEL_ENTRY=\([a-z0-9]*\)$/\1/p' "${PANEL_ENV}" | head -n1)"
+  SECRET="$(sed -n 's/^PANEL_SECRET=\([a-f0-9]*\)$/\1/p' "${PANEL_ENV}" | head -n1)"
+}
+
+save() {
+  install -d -m 0750 "$(dirname "${PANEL_ENV}")"
+  umask 077
+  printf 'PANEL_MODE=%s\nPANEL_PORT=%s\nPANEL_ENTRY=%s\nPANEL_SECRET=%s\n' \
+    "${MODE}" "${PORT}" "${ENTRY}" "${SECRET}" > "${PANEL_ENV}.tmp"
+  mv "${PANEL_ENV}.tmp" "${PANEL_ENV}"
+}
+
+random_chars() { # count alphabet
+  # A bounded read, and no pipefail here: head closing early would otherwise
+  # kill tr with SIGPIPE and abort the script under set -e.
+  local out
+  out="$(set +o pipefail; head -c 4096 /dev/urandom | LC_ALL=C tr -dc "$2" | head -c "$1")"
+  [[ "${#out}" -eq "$1" ]] || fail "could not generate random characters"
+  printf '%s' "${out}"
+}
+
+port_in_use() {
+  ss -ltnH 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$1\$"
+}
+
+valid_port() {
+  [[ "$1" =~ ^[0-9]+$ ]] || return 1
+  (( $1 >= 1024 && $1 <= 65535 )) || return 1
+  # App processes use 30000-39999 and the API listens on 8080.
+  (( $1 < 30000 || $1 > 39999 )) || return 1
+  [[ "$1" != 8080 ]]
+}
+
+pick_port() {
+  local p
+  for _ in $(seq 1 50); do
+    p="$(shuf -i 10000-29999 -n 1)"
+    port_in_use "$p" || { echo "$p"; return 0; }
+  done
+  fail "could not find a free port"
+}
+
+public_ip() {
+  local ip=""
+  ip="$(curl -fsS --max-time 3 https://api.ipify.org 2>/dev/null || true)"
+  [[ "${ip}" =~ ^[0-9a-fA-F:.]+$ ]] || ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  echo "${ip:-SERVER_IP}"
+}
+
+# Writes the panel site for the saved mode. Every gated location returns 404
+# unless the entry cookie matches. (A map in http context would need a larger
+# map_hash_bucket_size for the long secret; this changes nothing global.)
+render() {
+  [[ -f "${TEMPLATE}" ]] || fail "template ${TEMPLATE} not found; re-run install.sh"
+  local tmp
+  tmp="$(mktemp)"
+  if [[ "${MODE}" == port ]]; then
+    awk -v port="${PORT}" -v entry="${ENTRY}" -v secret="${SECRET}" '
+      /listen 80 default_server;/ {
+        print "    listen " port ";"
+        print "    listen [::]:" port ";"
+        next
+      }
+      /server_name _;/ {
+        print
+        print ""
+        print "    # Security entrance: open /" entry " once to unlock the panel in this browser."
+        print "    location = /" entry " {"
+        print "        add_header Set-Cookie \"arvedeploy_entry=" secret "; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax\" always;"
+        print "        add_header Cache-Control \"no-store\" always;"
+        print "        return 302 /;"
+        print "    }"
+        print ""
+        print "    # GitHub cannot carry the entry cookie; webhooks are signed instead."
+        print "    location ^~ /api/v1/webhooks/ {"
+        print "        client_max_body_size 25m;"
+        print "        proxy_pass http://127.0.0.1:8080;"
+        print "        proxy_http_version 1.1;"
+        print "        proxy_set_header Host $host;"
+        print "        proxy_set_header X-Real-IP $remote_addr;"
+        print "        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;"
+        print "        proxy_set_header X-Forwarded-Proto $scheme;"
+        print "    }"
+        next
+      }
+      /^    location \/ \{/ || /^    location \/api\/ \{/ || /^    location ~ \^\/api\/v1\/deployments\// {
+        print
+        print "        if ($cookie_arvedeploy_entry != \"" secret "\") { return 404; }"
+        next
+      }
+      { print }
+    ' "${TEMPLATE}" > "${tmp}"
+    grep -q "listen ${PORT};" "${tmp}" || fail "template did not render (listen)"
+    [[ "$(grep -c 'cookie_arvedeploy_entry !=' "${tmp}")" -eq 3 ]] || fail "template did not render (gates)"
+    rm -f "${MAP}"
+    # Port 80 keeps serving app domains and ACME challenges; anything else
+    # (the bare IP, unknown names) gets no answer instead of the panel.
+    cat > "${CATCHALL}" <<'NGINX'
+# Managed by ARVEDEPLOY (arvedeploy-panel). Port 80 catch-all: the panel is on
+# its own port, so unknown hosts and the bare IP get no answer.
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+
+    location /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+    }
+    location / {
+        return 444;
+    }
+}
+NGINX
+    ln -sf "${CATCHALL}" "${CATCHALL_LINK}"
+  else
+    cp "${TEMPLATE}" "${tmp}"
+    rm -f "${MAP}" "${CATCHALL_LINK}" "${CATCHALL}"
+  fi
+  # The site holds the cookie secret: not world-readable.
+  install -m 0640 "${tmp}" "${SITE}"
+  rm -f "${tmp}"
+  ln -sf "${SITE}" "${SITE_LINK}"
+
+  [[ -z "${NO_RELOAD}" ]] || return 0
+  local log
+  log="$(mktemp)"
+  if ! nginx -t 2>"${log}"; then
+    if grep -q "duplicate default server" "${log}"; then
+      # Another site owns the default server on port 80: keep it.
+      if [[ "${MODE}" == port ]]; then
+        rm -f "${CATCHALL_LINK}" "${CATCHALL}"
+      else
+        sed -i 's/listen 80 default_server;/listen 80;/' "${SITE}"
+        echo "Note: another nginx site is the default server on port 80; the panel answers only on its domain." >&2
+      fi
+      nginx -t 2>"${log}" || { cat "${log}" >&2; rm -f "${log}"; fail "nginx configuration is invalid"; }
+    else
+      cat "${log}" >&2
+      rm -f "${log}"
+      fail "nginx configuration is invalid"
+    fi
+  fi
+  rm -f "${log}"
+  systemctl reload nginx
+}
+
+open_firewall() {
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+    ufw allow "${PORT}/tcp" >/dev/null && echo "ufw: allowed ${PORT}/tcp"
+  fi
+}
+
+info() {
+  load
+  if [[ "${MODE}" == port ]]; then
+    echo "Panel:  http://$(public_ip):${PORT}/${ENTRY}"
+    echo "Open that address once per browser; without it the panel answers 404."
+    echo "Cloud firewall / security group: allow TCP ${PORT}."
+  else
+    echo "Panel:  http://$(public_ip)/ (port 80, classic mode)"
+    echo "Run 'sudo arvedeploy-panel enable' for a private port and entry path."
+  fi
+}
+
+cmd="${1:-info}"
+case "${cmd}" in
+  info)
+    info
+    ;;
+  enable)
+    load
+    if [[ -n "${2:-}" ]]; then
+      valid_port "$2" || fail "port must be 1024-65535, not 8080 or 30000-39999"
+      PORT="$2"
+    elif [[ "${MODE}" != port || -z "${PORT}" ]]; then
+      PORT="$(pick_port)"
+    fi
+    [[ -n "${ENTRY}" ]] || ENTRY="$(random_chars 8 'a-z0-9')"
+    [[ -n "${SECRET}" ]] || SECRET="$(random_chars 48 'a-f0-9')"
+    MODE=port
+    save
+    render
+    open_firewall
+    info
+    ;;
+  reset-entry)
+    load
+    [[ "${MODE}" == port ]] || fail "the panel is in classic mode; run 'enable' first"
+    ENTRY="$(random_chars 8 'a-z0-9')"
+    SECRET="$(random_chars 48 'a-f0-9')"
+    save
+    render
+    info
+    ;;
+  disable)
+    load
+    MODE=classic
+    save
+    render
+    info
+    ;;
+  apply)
+    load
+    [[ -n "${MODE}" ]] || fail "no saved panel settings"
+    if [[ "${MODE}" == port ]]; then
+      [[ -n "${PORT}" && -n "${ENTRY}" && -n "${SECRET}" ]] || fail "saved panel settings are incomplete"
+    fi
+    render
+    [[ "${MODE}" != port ]] || open_firewall
+    ;;
+  *)
+    sed -n '3,16p' "$0" >&2
+    exit 1
+    ;;
+esac
